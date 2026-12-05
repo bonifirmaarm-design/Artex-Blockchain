@@ -34,8 +34,9 @@ pub struct SenderContent {
 ///   with the next block's base fee, and the pool's own rules: the sender's
 ///   pooled transactions must together fit its balance, replacements must
 ///   raise both fees by [`PoolConfig::price_bump_percent`], and per-sender
-///   and global limits hold (a full pool evicts cheaper transactions of
-///   other senders, never the newcomer's own).
+///   and global limits hold (a full pool evicts other senders' queued
+///   transactions first, then cheaper pending ones, never the newcomer's
+///   own; a queued newcomer never evicts a pending transaction).
 /// * [`TxPool::select`] returns pending transactions greedily by effective
 ///   tip, strictly in nonce order per sender, within the gas budget (sum of
 ///   gas limits) and the byte budget (sum of in-block RLP sizes).
