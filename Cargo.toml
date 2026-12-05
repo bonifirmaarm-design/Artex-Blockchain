@@ -1,0 +1,68 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/crypto",
+    "crates/primitives",
+    "crates/interfaces",
+    "crates/storage",
+    "crates/execution",
+    "crates/txpool",
+    "crates/network",
+    "crates/consensus",
+    "crates/rpc",
+    "crates/node",
+    "crates/wallet",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.87"
+repository = "https://github.com/bonifirmaarm-design/Artex-Blockchain"
+publish = false
+
+[workspace.dependencies]
+# Internal crates
+artex-crypto = { path = "crates/crypto" }
+artex-primitives = { path = "crates/primitives" }
+artex-interfaces = { path = "crates/interfaces" }
+
+# Ethereum-compatible primitives and encoding
+alloy-primitives = { version = "1.7", features = ["rlp"] }
+alloy-rlp = { version = "0.3", features = ["derive"] }
+
+# Post-quantum and classical cryptography (audited-community RustCrypto / dalek crates)
+ml-dsa = { version = "0.1.2", features = ["zeroize"] }
+ml-kem = { version = "0.3.4", features = ["getrandom", "zeroize"] }
+x25519-dalek = { version = "3", features = ["static_secrets", "getrandom"] }
+sha3 = "0.10"
+getrandom = "0.3"
+zeroize = "1"
+
+# General
+thiserror = "2"
+hex = "0.4"
+clap = { version = "4", features = ["derive"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+expect_used = "warn"
+panic = "warn"
+arithmetic_side_effects = "warn"
+
+[profile.dev]
+# Post-quantum crypto is ~50x slower unoptimised; keep debug builds usable.
+opt-level = 1
+
+[profile.test]
+opt-level = 2
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

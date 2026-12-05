@@ -1,0 +1,16 @@
+[package]
+name = "artex-interfaces"
+description = "Contracts between Artex modules: storage, execution, txpool, network, consensus"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+artex-crypto.workspace = true
+artex-primitives.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

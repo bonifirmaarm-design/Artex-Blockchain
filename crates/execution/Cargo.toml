@@ -1,0 +1,15 @@
+[package]
+name = "artex-execution"
+description = "Deterministic EVM execution for Artex built on revm, with post-quantum transactions"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+artex-primitives.workspace = true
+artex-interfaces.workspace = true
+
+[lints]
+workspace = true

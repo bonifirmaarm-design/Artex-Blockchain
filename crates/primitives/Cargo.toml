@@ -1,0 +1,17 @@
+[package]
+name = "artex-primitives"
+description = "Consensus-critical data types of Artex: transactions, blocks, receipts, validators"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+artex-crypto.workspace = true
+alloy-primitives.workspace = true
+alloy-rlp.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

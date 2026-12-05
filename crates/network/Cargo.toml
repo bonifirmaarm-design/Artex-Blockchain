@@ -1,0 +1,15 @@
+[package]
+name = "artex-network"
+description = "Peer-to-peer networking for Artex over libp2p with post-quantum encrypted channels"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+artex-primitives.workspace = true
+artex-interfaces.workspace = true
+
+[lints]
+workspace = true

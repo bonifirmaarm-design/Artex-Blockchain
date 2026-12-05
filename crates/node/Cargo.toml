@@ -1,0 +1,21 @@
+[package]
+name = "artex-node"
+description = "The Artex node binary: wires storage, execution, txpool, network, consensus and RPC"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "artex-node"
+path = "src/main.rs"
+
+[dependencies]
+artex-crypto.workspace = true
+artex-primitives.workspace = true
+artex-interfaces.workspace = true
+clap.workspace = true
+
+[lints]
+workspace = true
