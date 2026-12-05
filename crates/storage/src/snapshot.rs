@@ -1,7 +1,8 @@
 //! Read-only snapshots of the committed state.
 
-use crate::codec::{db, decode_account, decode_u256, storage_key};
-use crate::tables::{ACCOUNTS, CODE, PUBLIC_KEYS, STORAGE};
+use crate::codec::{db, decode_u256, storage_key};
+use crate::root::read_account;
+use crate::tables::{ACCOUNTS, CODE, NO_STORAGE, PUBLIC_KEYS, STORAGE};
 use alloy_primitives::{Address, B256, Bytes, U256};
 use artex_crypto::PublicKey;
 use artex_interfaces::{AccountInfo, StateView, StorageError};
@@ -31,13 +32,20 @@ impl core::fmt::Debug for Snapshot {
 impl StateView for Snapshot {
     fn account(&self, address: &Address) -> Result<Option<AccountInfo>, StorageError> {
         let table = self.txn.open_table(ACCOUNTS).map_err(db)?;
-        table.get(address.as_slice()).map_err(db)?.map(|v| decode_account(v.value())).transpose()
+        Ok(read_account(&table, address)?.map(|a| a.info))
     }
 
     fn storage(&self, address: &Address, slot: &U256) -> Result<U256, StorageError> {
+        // Slots live under the account's current storage trie id: slots of
+        // a wiped or deleted storage are unreachable even before they are
+        // garbage-collected.
+        let accounts = self.txn.open_table(ACCOUNTS).map_err(db)?;
+        let id = match read_account(&accounts, address)? {
+            Some(a) if a.storage_id != NO_STORAGE => a.storage_id,
+            _ => return Ok(U256::ZERO),
+        };
         let table = self.txn.open_table(STORAGE).map_err(db)?;
-        let key = storage_key(address, slot);
-        match table.get(key.as_slice()).map_err(db)? {
+        match table.get(storage_key(id, slot).as_slice()).map_err(db)? {
             Some(v) => decode_u256(v.value()),
             None => Ok(U256::ZERO),
         }

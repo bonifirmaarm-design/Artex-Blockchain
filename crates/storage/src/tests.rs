@@ -17,6 +17,7 @@ use artex_primitives::{
 use std::collections::BTreeMap;
 
 mod audit;
+mod bench;
 mod model;
 
 const CHAIN: u64 = 7777;
@@ -163,6 +164,13 @@ fn root_from_scratch(store: &Store, accounts: &[Address]) -> B256 {
         }
     }
     state_root_unhashed(state)
+}
+
+/// The record the store keeps for `address` (fields, storage root and id).
+fn stored_account(store: &Store, address: &Address) -> Option<crate::codec::StoredAccount> {
+    let txn = store_read(store);
+    let table = txn.open_table(crate::tables::ACCOUNTS).unwrap();
+    crate::root::read_account(&table, address).unwrap()
 }
 
 fn store_read(store: &Store) -> redb::ReadTransaction {
@@ -323,7 +331,7 @@ fn contract_storage_and_code() {
     assert_eq!(snap.code(&keccak256(&code)).unwrap(), Some(code));
     let expected =
         storage_root_unhashed(slots.iter().map(|(k, v)| (B256::from(k.to_be_bytes()), *v)));
-    assert_eq!(crate::root::storage_root(&slots), expected);
+    assert_eq!(stored_account(&s, &contract).unwrap().storage_root, expected);
 
     // Overwrite one slot, delete the other with a zero.
     let mut c2 = StateChanges::default();
@@ -543,4 +551,231 @@ fn store_is_shareable_across_threads() {
         r.join().unwrap();
     }
     assert_eq!(s.head().unwrap().number, 3);
+}
+
+/// Number of rows of storage trie `id` in the slot and trie node tables.
+fn rows_of(store: &Store, id: u64) -> (usize, usize) {
+    let txn = store_read(store);
+    let (start, end) = crate::codec::storage_range(id);
+    let slots = txn.open_table(crate::tables::STORAGE).unwrap();
+    let slots = slots.range(start.as_slice()..=end.as_slice()).unwrap().count();
+    let (start, end) = crate::codec::node_range(id);
+    let nodes = txn.open_table(crate::tables::TRIE_NODES).unwrap();
+    let nodes = nodes.range(start.as_slice()..=end.as_slice()).unwrap().count();
+    (slots, nodes)
+}
+
+fn garbage_queue(store: &Store) -> Vec<u64> {
+    use redb::ReadableTable;
+    let txn = store_read(store);
+    let t = txn.open_table(crate::tables::GARBAGE).unwrap();
+    t.iter().unwrap().map(|e| e.unwrap().0.value()).collect()
+}
+
+fn commit_changes(store: &Store, c: &StateChanges) {
+    let (b, cert, r) = make_block(store, vec![], c);
+    store.commit(&b, &cert, &r, c).unwrap();
+}
+
+fn contract_change(wipe: bool, slots: BTreeMap<U256, U256>) -> AccountChange {
+    AccountChange::Updated {
+        info: info(1, U256::ZERO),
+        wipe_storage: wipe,
+        storage: slots,
+        code: None,
+        public_key: None,
+    }
+}
+
+#[test]
+fn wiping_a_huge_storage_is_constant_time_and_collected_in_steps() {
+    let s = store();
+    let contract = Address::repeat_byte(0xcc);
+    let big: BTreeMap<U256, U256> =
+        (1..=3000u64).map(|i| (U256::from(i), U256::from(i * 7))).collect();
+    let mut c = StateChanges::default();
+    c.accounts.insert(contract, contract_change(false, big.clone()));
+    commit_changes(&s, &c);
+    let old = stored_account(&s, &contract).unwrap();
+    let (slots, nodes) = rows_of(&s, old.storage_id);
+    assert_eq!(slots, 3000);
+    assert!(nodes > 3000, "every leaf and branch is stored: {nodes}");
+    let before_wipe = s.snapshot().unwrap();
+
+    // Damage the old storage: a wipe that read it would fail.
+    let w = s.db.begin_write().unwrap();
+    {
+        let key = crate::codec::storage_key(old.storage_id, &U256::from(5u64));
+        w.open_table(crate::tables::STORAGE).unwrap().insert(key.as_slice(), &b"x"[..]).unwrap();
+        let root = crate::codec::node_key(old.storage_id, &alloy_trie::Nibbles::new());
+        w.open_table(crate::tables::TRIE_NODES)
+            .unwrap()
+            .insert(root.as_slice(), &b"x"[..])
+            .unwrap();
+    }
+    w.commit().unwrap();
+
+    // Re-create the contract with one slot: a fresh trie under a new id.
+    let mut fresh = BTreeMap::new();
+    fresh.insert(U256::from(5u64), U256::from(1u64));
+    let mut c = StateChanges::default();
+    c.accounts.insert(contract, contract_change(true, fresh.clone()));
+    commit_changes(&s, &c);
+    let new = stored_account(&s, &contract).unwrap();
+    assert_ne!(new.storage_id, old.storage_id);
+    assert_eq!(
+        new.storage_root,
+        storage_root_unhashed([(B256::from(U256::from(5u64).to_be_bytes()), U256::from(1u64))])
+    );
+    let snap = s.snapshot().unwrap();
+    assert_eq!(snap.storage(&contract, &U256::from(5u64)).unwrap(), U256::from(1u64));
+    assert_eq!(snap.storage(&contract, &U256::from(6u64)).unwrap(), U256::ZERO);
+    // The snapshot from before the wipe still sees the old storage (MVCC).
+    assert_eq!(before_wipe.storage(&contract, &U256::from(6u64)).unwrap(), U256::from(42u64));
+    drop(before_wipe);
+
+    // The commit that queued the old trie already collected one budget of
+    // it; later commits each collect at most one more.
+    assert_eq!(garbage_queue(&s), vec![old.storage_id]);
+    let budget = crate::store::GC_ROWS_PER_COMMIT;
+    let (slots_left, nodes_left) = rows_of(&s, old.storage_id);
+    assert_eq!(slots_left + nodes_left, 3000 + nodes - budget);
+    let mut blocks = 0;
+    while !garbage_queue(&s).is_empty() {
+        let (a, b) = rows_of(&s, old.storage_id);
+        commit_changes(&s, &StateChanges::default());
+        let (c, d) = rows_of(&s, old.storage_id);
+        assert!(a + b - (c + d) <= budget);
+        blocks += 1;
+        assert!(blocks < 20);
+    }
+    assert_eq!(rows_of(&s, old.storage_id), (0, 0));
+    assert!(blocks >= 4, "{blocks}");
+    // The live storage was never touched.
+    assert_eq!(rows_of(&s, new.storage_id).0, 1);
+    assert_eq!(
+        s.head().unwrap().state_root,
+        root_from_scratch(&s, &[alice().address(), contract, KEY_REGISTRY_ADDRESS])
+    );
+}
+
+#[test]
+fn deleted_and_recreated_accounts_start_with_empty_storage() {
+    let s = store();
+    let contract = Address::repeat_byte(0xcc);
+    let slots: BTreeMap<U256, U256> = (1..=50u64).map(|i| (U256::from(i), U256::from(i))).collect();
+    let mut c = StateChanges::default();
+    c.accounts.insert(contract, contract_change(false, slots));
+    commit_changes(&s, &c);
+    let first = stored_account(&s, &contract).unwrap().storage_id;
+
+    let mut c = StateChanges::default();
+    c.accounts.insert(contract, AccountChange::Deleted);
+    commit_changes(&s, &c);
+    assert!(stored_account(&s, &contract).is_none());
+    assert_eq!(rows_of(&s, first), (0, 0), "a small dead trie is collected at once");
+
+    // Re-created later without a wipe flag: no old slot resurfaces.
+    let mut one = BTreeMap::new();
+    one.insert(U256::from(60u64), U256::from(9u64));
+    let mut c = StateChanges::default();
+    c.accounts.insert(contract, contract_change(false, one));
+    commit_changes(&s, &c);
+    let snap = s.snapshot().unwrap();
+    assert_eq!(snap.storage(&contract, &U256::from(1u64)).unwrap(), U256::ZERO);
+    assert_eq!(snap.storage(&contract, &U256::from(60u64)).unwrap(), U256::from(9u64));
+    let second = stored_account(&s, &contract).unwrap().storage_id;
+    assert!(second > first, "storage ids are never reused");
+
+    // Emptying a storage slot by slot releases its id.
+    let mut zero = BTreeMap::new();
+    zero.insert(U256::from(60u64), U256::ZERO);
+    let mut c = StateChanges::default();
+    c.accounts.insert(contract, contract_change(false, zero));
+    commit_changes(&s, &c);
+    let record = stored_account(&s, &contract).unwrap();
+    assert_eq!(
+        (record.storage_id, record.storage_root),
+        (crate::tables::NO_STORAGE, EMPTY_ROOT_HASH)
+    );
+    assert_eq!(rows_of(&s, second), (0, 0));
+    assert_eq!(
+        s.head().unwrap().state_root,
+        root_from_scratch(&s, &[alice().address(), contract, KEY_REGISTRY_ADDRESS])
+    );
+}
+
+#[test]
+fn code_change_updates_the_account_leaf() {
+    let s = store();
+    let contract = Address::repeat_byte(0xcc);
+    for code in [&b"\x60\x00"[..], &b"\x60\x01\x00"[..]] {
+        let code = Bytes::copy_from_slice(code);
+        let mut c = StateChanges::default();
+        c.accounts.insert(
+            contract,
+            AccountChange::Updated {
+                info: AccountInfo { nonce: 1, balance: U256::ZERO, code_hash: keccak256(&code) },
+                wipe_storage: false,
+                storage: BTreeMap::new(),
+                code: Some(code.clone()),
+                public_key: None,
+            },
+        );
+        commit_changes(&s, &c);
+        assert_eq!(s.snapshot().unwrap().code(&keccak256(&code)).unwrap(), Some(code));
+        assert_eq!(
+            s.head().unwrap().state_root,
+            root_from_scratch(&s, &[alice().address(), contract, KEY_REGISTRY_ADDRESS])
+        );
+    }
+}
+
+#[test]
+fn state_root_with_writes_nothing() {
+    let s = store();
+    let changes = transfer_changes(&s);
+    let tables = |s: &Store| {
+        use redb::ReadableTable;
+        let txn = store_read(s);
+        [crate::tables::TRIE_NODES, crate::tables::ACCOUNTS, crate::tables::STORAGE].map(|t| {
+            let t = txn.open_table(t).unwrap();
+            let rows = t.iter().unwrap().map(|e| e.unwrap());
+            rows.map(|(k, v)| (k.value().to_vec(), v.value().to_vec())).collect::<Vec<_>>()
+        })
+    };
+    let before = tables(&s);
+    let root = s.state_root_with(&changes).unwrap();
+    assert_eq!(tables(&s), before);
+    let (b, cert, r) = make_block(&s, vec![transfer_tx(0)], &changes);
+    assert_eq!(b.header.state_root, root);
+    s.commit(&b, &cert, &r, &changes).unwrap();
+    assert_ne!(tables(&s), before);
+    assert_eq!(s.head().unwrap().state_root, root);
+}
+
+#[test]
+fn databases_of_another_schema_are_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("artex.redb");
+    {
+        let s = Store::open(&path).unwrap();
+        s.init_genesis(&genesis()).unwrap();
+        let w = s.db.begin_write().unwrap();
+        w.open_table(crate::tables::META).unwrap().insert(crate::tables::META_SCHEMA, 1).unwrap();
+        w.commit().unwrap();
+    }
+    let err = Store::open(&path).unwrap_err();
+    assert!(
+        matches!(&err, StorageError::InvalidData(m) if m.contains("schema 1") && m.contains("resync")),
+        "{err}"
+    );
+    // A database with blocks but no schema version is refused too.
+    {
+        let db = redb::Database::create(&path).unwrap();
+        let w = db.begin_write().unwrap();
+        w.open_table(crate::tables::META).unwrap().remove(crate::tables::META_SCHEMA).unwrap();
+        w.commit().unwrap();
+    }
+    assert!(matches!(Store::open(&path), Err(StorageError::InvalidData(_))));
 }
