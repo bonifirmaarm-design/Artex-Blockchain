@@ -137,9 +137,12 @@ fn check_sender(
         }
         _ => {}
     }
-    let max_cost = U256::from(tx.tx.gas_limit)
-        .checked_mul(U256::from(tx.tx.max_fee_per_gas))
-        .and_then(|fees| fees.checked_add(tx.tx.value))
+    // The fee product is taken in `u128` exactly as revm does: a product
+    // that overflows it makes the EVM reject the transaction whatever the
+    // balance, so the pool must not admit it either.
+    let max_cost = u128::from(tx.tx.gas_limit)
+        .checked_mul(tx.tx.max_fee_per_gas)
+        .and_then(|fees| U256::from(fees).checked_add(tx.tx.value))
         .ok_or_else(|| "maximum cost overflows".to_string())?;
     if account.balance < max_cost {
         return Err(format!(

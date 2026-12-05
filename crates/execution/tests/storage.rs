@@ -166,3 +166,43 @@ fn execute_commit_and_read_back() {
     let replay = executor().execute(&state, &env(3), &txs, true);
     assert!(replay.is_err());
 }
+
+/// Coins sent to the key registry (directly, or as a SELFDESTRUCT
+/// beneficiary) in the same block as key registrations: execution reports
+/// the registry's new balance, storage adds the key slots, and the block
+/// commits with a matching state root. Only the protocol writes registry
+/// slots.
+#[test]
+fn registry_receiving_coins_alongside_key_registrations() {
+    use artex_primitives::TxKind;
+
+    let (a, b) = (alice(), bob());
+    let store = Store::in_memory().unwrap();
+    store.init_genesis(&genesis()).unwrap();
+    let registry = |state: &dyn StateView| state.account(&KEY_REGISTRY_ADDRESS).unwrap().unwrap();
+    let before = registry(&store.snapshot().unwrap());
+
+    // PUSH2 0x5051 SELFDESTRUCT, run as init code with a 2-coin endowment.
+    let to_registry = vec![0x61, 0x50, 0x51, 0xff];
+    let txs = [
+        transfer(&a, 0, KEY_REGISTRY_ADDRESS, coins(3)),
+        sign(&a, body(1, TxKind::Create, coins(2), to_registry, 200_000)),
+        transfer(&b, 0, KEY_REGISTRY_ADDRESS, coins(1)),
+    ];
+    let (block, outcome) = produce_block(&store, &txs);
+    assert!(outcome.receipts.iter().all(|r| r.success));
+
+    let state = store.snapshot().unwrap();
+    assert_eq!(state.state_root(), block.header.state_root);
+    let after = registry(&state);
+    assert_eq!(after.balance, before.balance + coins(6));
+    assert_eq!((after.nonce, after.code_hash), (before.nonce, before.code_hash));
+    for k in [&a, &b] {
+        assert_eq!(state.public_key(&k.address()).unwrap(), Some(k.public_key()));
+        assert_eq!(
+            state.storage(&KEY_REGISTRY_ADDRESS, &key_registry_slot(&k.address())).unwrap(),
+            key_commitment(&k.public_key())
+        );
+    }
+    assert!(state.account(&a.address().create(1)).unwrap().is_none(), "destroyed (EIP-6780)");
+}
