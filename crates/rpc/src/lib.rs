@@ -37,7 +37,7 @@
 //! - `eth_getBlockByNumber`, `eth_getBlockByHash`,
 //!   `eth_getBlockTransactionCountByNumber`, `eth_getBlockTransactionCountByHash`,
 //!   `eth_getBlockReceipts`
-//! - `eth_getTransactionByHash` (сначала блоки, затем пул),
+//! - `eth_getTransactionByHash`, `eth_getRawTransactionByHash` (сначала блоки, затем пул),
 //!   `eth_getTransactionByBlockNumberAndIndex`, `eth_getTransactionByBlockHashAndIndex`,
 //!   `eth_getTransactionReceipt`
 //! - `eth_sendRawTransaction` (конверт `0x50`, проверка chain id, `TxPool::insert`)

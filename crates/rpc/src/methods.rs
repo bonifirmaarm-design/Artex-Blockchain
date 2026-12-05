@@ -524,6 +524,19 @@ pub(crate) fn get_transaction_by_hash(
     Ok(ctx.pool.get(&h).map(|tx| RpcTransaction::new(&tx, &h, None)))
 }
 
+/// `eth_getRawTransactionByHash`: the signed `0x50` envelope of a committed or
+/// pending transaction, or `null`.
+pub(crate) fn get_raw_transaction_by_hash(
+    ctx: &RpcContext,
+    p: Params<'_>,
+) -> RpcResult<Option<String>> {
+    let HexHash(h) = p.sequence().next()?;
+    if let Some((tx, _)) = ctx.storage.transaction(&h).map_err(storage)? {
+        return Ok(Some(data(&tx.encode_bytes())));
+    }
+    Ok(ctx.pool.get(&h).map(|tx| data(&tx.encode_bytes())))
+}
+
 fn transaction_in_block(
     ctx: &RpcContext,
     id: BlockId,

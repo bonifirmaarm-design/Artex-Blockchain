@@ -238,6 +238,7 @@ pub(crate) fn build_module(
     blocking(md, "eth_getBlockReceipts", m::get_block_receipts)?;
 
     blocking(md, "eth_getTransactionByHash", m::get_transaction_by_hash)?;
+    blocking(md, "eth_getRawTransactionByHash", m::get_raw_transaction_by_hash)?;
     blocking(
         md,
         "eth_getTransactionByBlockNumberAndIndex",
