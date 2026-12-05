@@ -11,7 +11,7 @@ use crate::ConsensusSink;
 use crate::consensus::NoConsensus;
 use crate::sync::SyncManager;
 use artex_interfaces::{Network, NetworkHandler, PeerId, PoolError, Topic, TxPool};
-use artex_primitives::{Block, Bytes, MAX_TX_SIZE_BYTES, SignedTransaction, TxHash};
+use artex_primitives::{Address, Block, Bytes, MAX_TX_SIZE_BYTES, SignedTransaction, TxHash};
 use std::sync::{Arc, OnceLock, PoisonError, RwLock, Weak};
 use tokio::sync::{Mutex as AsyncMutex, mpsc, watch};
 use tokio::task::JoinHandle;
@@ -104,6 +104,14 @@ impl TxPool for GossipPool {
 
     fn len(&self) -> usize {
         self.inner.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.inner.is_empty()
+    }
+
+    fn pending_nonce(&self, sender: &Address) -> Option<u64> {
+        self.inner.pending_nonce(sender)
     }
 }
 

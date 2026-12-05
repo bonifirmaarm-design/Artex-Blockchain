@@ -195,6 +195,11 @@ async fn gossip_pool_broadcasts_accepted_transactions_only() {
     assert!(s.node.gossip_pool.insert(transfer(&Keypair::from_seed(&[0x98; 32]), 0)).is_err());
     assert_eq!(s.network.sent_to(Topic::Transactions).len(), 2);
     assert_eq!(s.node.gossip_pool.len(), 1);
+    assert!(!s.node.gossip_pool.is_empty());
+    // RPC's pending nonce goes through the gossip pool to the real pool.
+    let sender = dev_account_key(1).address();
+    assert_eq!(s.node.gossip_pool.pending_nonce(&sender), s.node.pool.pending_nonce(&sender));
+    assert_eq!(s.node.gossip_pool.pending_nonce(&sender), Some(1));
 }
 
 #[test]
