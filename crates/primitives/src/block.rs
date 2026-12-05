@@ -2,11 +2,14 @@
 
 use crate::{SignedTransaction, merkle_root};
 use alloy_primitives::{Address, B256, Bloom, Bytes, keccak256};
-use alloy_rlp::{RlpDecodable, RlpEncodable};
+use alloy_rlp::{Decodable, RlpDecodable, RlpEncodable};
 use artex_crypto::{CryptoError, Domain, Keypair, PublicKey, Signature};
 
 /// A block header. Its Keccak-256 hash is the block hash.
-#[derive(Debug, Clone, PartialEq, Eq, RlpEncodable, RlpDecodable)]
+///
+/// Decoding enforces [`Header::MAX_EXTRA_DATA`], so a header that breaks the
+/// limit can never be accepted from the network or storage.
+#[derive(Debug, Clone, PartialEq, Eq, RlpEncodable)]
 pub struct Header {
     /// Network the block belongs to.
     pub chain_id: u64,
@@ -45,6 +48,45 @@ impl Header {
     /// The block hash.
     pub fn hash(&self) -> B256 {
         keccak256(crate::rlp_encode(self))
+    }
+}
+
+impl Decodable for Header {
+    fn decode(buf: &mut &[u8]) -> alloy_rlp::Result<Self> {
+        let list = alloy_rlp::Header::decode(buf)?;
+        if !list.list {
+            return Err(alloy_rlp::Error::UnexpectedString);
+        }
+        let (mut payload, rest) =
+            buf.split_at_checked(list.payload_length).ok_or(alloy_rlp::Error::InputTooShort)?;
+        let p = &mut payload;
+        let header = Self {
+            chain_id: Decodable::decode(p)?,
+            parent_hash: Decodable::decode(p)?,
+            number: Decodable::decode(p)?,
+            timestamp_ms: Decodable::decode(p)?,
+            proposer: Decodable::decode(p)?,
+            validators_hash: Decodable::decode(p)?,
+            state_root: Decodable::decode(p)?,
+            tx_root: Decodable::decode(p)?,
+            receipts_root: Decodable::decode(p)?,
+            logs_bloom: Decodable::decode(p)?,
+            gas_used: Decodable::decode(p)?,
+            gas_limit: Decodable::decode(p)?,
+            base_fee_per_gas: Decodable::decode(p)?,
+            extra_data: Decodable::decode(p)?,
+        };
+        if !payload.is_empty() {
+            return Err(alloy_rlp::Error::ListLengthMismatch {
+                expected: list.payload_length,
+                got: list.payload_length.saturating_sub(payload.len()),
+            });
+        }
+        if header.extra_data.len() > Self::MAX_EXTRA_DATA {
+            return Err(alloy_rlp::Error::Custom("header extra_data too long"));
+        }
+        *buf = rest;
+        Ok(header)
     }
 }
 
@@ -229,5 +271,59 @@ mod tests {
             m(&mut h);
             assert_ne!(h.hash(), base.hash(), "field {i} not hashed");
         }
+    }
+
+    /// PoC: a Byzantine proposer stuffed `extra_data` far beyond the documented
+    /// limit and honest nodes still decoded (and could accept) the block.
+    #[test]
+    fn oversized_extra_data_is_rejected_at_decode() {
+        let proposer = Keypair::from_seed(&[10; 32]);
+        let mut h = header(proposer.address());
+        h.extra_data = Bytes::from(vec![0xee; Header::MAX_EXTRA_DATA]);
+        let ok = ProposedBlock { header: h.clone(), transactions: vec![] }.seal(&proposer).unwrap();
+        assert_eq!(Block::decode_bytes(&ok.encode_bytes()).unwrap(), ok);
+        assert_eq!(crate::rlp_decode_exact::<Header>(&crate::rlp_encode(&h)).unwrap(), h);
+
+        for len in [Header::MAX_EXTRA_DATA + 1, 56, 64 * 1024] {
+            h.extra_data = Bytes::from(vec![0xee; len]);
+            let bad =
+                ProposedBlock { header: h.clone(), transactions: vec![] }.seal(&proposer).unwrap();
+            assert!(Block::decode_bytes(&bad.encode_bytes()).is_err(), "len {len}");
+            assert!(crate::rlp_decode_exact::<Header>(&crate::rlp_encode(&h)).is_err());
+        }
+    }
+
+    /// The hand-written header decoder accepts exactly the canonical
+    /// 14-field list and nothing else.
+    #[test]
+    fn header_decoder_rejects_malformed_lists() {
+        let h = header(Address::repeat_byte(4));
+        let good = crate::rlp_encode(&h);
+        let mut body = good.as_slice();
+        alloy_rlp::Header::decode(&mut body).unwrap();
+        let relist = |payload: &[u8]| {
+            let mut out = Vec::new();
+            alloy_rlp::Header { list: true, payload_length: payload.len() }.encode(&mut out);
+            out.extend_from_slice(payload);
+            out
+        };
+        assert_eq!(relist(body), good);
+        assert_eq!(crate::rlp_decode_exact::<Header>(&relist(body)).unwrap(), h);
+
+        let extra_field = relist(&[body, &[0x80]].concat());
+        assert!(crate::rlp_decode_exact::<Header>(&extra_field).is_err());
+        let missing_field = relist(&body[..body.len() - 1]); // drop extra_data (0x80)
+        assert!(crate::rlp_decode_exact::<Header>(&missing_field).is_err());
+        let as_string = crate::rlp_encode(body);
+        assert!(crate::rlp_decode_exact::<Header>(&as_string).is_err());
+        let truncated = &good[..good.len() - 1];
+        assert!(crate::rlp_decode_exact::<Header>(truncated).is_err());
+        let mut trailing = good.clone();
+        trailing.push(0x80);
+        assert!(crate::rlp_decode_exact::<Header>(&trailing).is_err());
+        // The decoder leaves the bytes after the header for the caller.
+        let mut buf = trailing.as_slice();
+        assert_eq!(Header::decode(&mut buf).unwrap(), h);
+        assert_eq!(buf, &[0x80]);
     }
 }
