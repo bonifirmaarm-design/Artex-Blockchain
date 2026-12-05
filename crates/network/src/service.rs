@@ -5,19 +5,21 @@ use crate::config::NetworkConfig;
 use crate::handshake::{
     Established, HandshakeError, LocalIdentity, initiator_start, responder_start,
 };
+use crate::host::{HandshakeRate, Host, Hosts};
 use crate::limiter::RateLimiter;
-use crate::queue::{OutboundQueue, PushError};
+use crate::queue::{Budget, Charge, OutboundQueue, PushError};
+use crate::reputation::{Reputation, ban_end};
 use crate::wire::{
     Frame, WireError, check_frame_len, max_payload_size, open_frame, parse_frame, read_body,
     read_len, seal_keepalive, seal_message,
 };
 use artex_crypto::Keypair;
-use artex_interfaces::{Network, NetworkError, NetworkHandler, PeerId, Topic};
+use artex_interfaces::{Misbehaviour, Network, NetworkError, NetworkHandler, PeerId, Topic};
 use artex_primitives::Bytes;
 use core::fmt;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::SocketAddr;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -33,12 +35,6 @@ use tokio::time::{Instant, sleep, sleep_until, timeout, timeout_at};
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 /// Pause after a failed `accept` (e.g. out of file descriptors).
 const ACCEPT_ERROR_PAUSE: Duration = Duration::from_millis(100);
-/// Most inbound handshakes one remote host may have in progress at once,
-/// so that one host cannot hold every handshake slot with silent sockets.
-const MAX_PENDING_HANDSHAKES_PER_HOST: usize = 2;
-/// Most established inbound connections from one remote host. Node
-/// identities cost nothing, so without this one host could fill every slot.
-const MAX_INBOUND_PER_HOST: usize = 4;
 
 /// Errors from [`NetworkService::start`].
 #[derive(Debug, thiserror::Error)]
@@ -60,34 +56,6 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     // All guarded state is updated with plain field writes, so it stays
     // consistent even if a holder panicked; never propagate poisoning.
     m.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-/// The remote host an inbound connection is counted against for the
-/// per-host limits: an IPv4 address, or the /64 prefix of an IPv6 address
-/// (a single machine usually controls a whole /64).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Host {
-    V4(Ipv4Addr),
-    V6(u64),
-}
-
-impl Host {
-    /// The host of a remote address. `None` for the default loopback
-    /// addresses `127.0.0.1` and `::1`, which are exempt from per-host
-    /// limits so that local multi-node networks keep working (only local
-    /// processes can connect from them).
-    fn of(addr: SocketAddr) -> Option<Self> {
-        let ip = match addr.ip() {
-            IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
-            v4 => v4,
-        };
-        match ip {
-            IpAddr::V4(v4) if v4 == Ipv4Addr::LOCALHOST => None,
-            IpAddr::V4(v4) => Some(Host::V4(v4)),
-            IpAddr::V6(v6) if v6 == Ipv6Addr::LOCALHOST => None,
-            IpAddr::V6(v6) => Some(Host::V6(u64::try_from(v6.to_bits() >> 64).unwrap_or(u64::MAX))),
-        }
-    }
 }
 
 /// Inbound handshakes in progress, per remote host.
@@ -147,6 +115,9 @@ struct Conn {
     inbound: bool,
     /// The remote host of an inbound connection, if per-host limits apply.
     host: Option<Host>,
+    /// The remote host in either direction, for host bans (`None` if the
+    /// address is exempt).
+    remote_host: Option<Host>,
     queue: OutboundQueue,
     closed: Signal,
 }
@@ -177,7 +148,7 @@ impl Drop for ConnGuard<'_> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Enqueued {
     Queued,
-    /// Best-effort topic and the queue is full: the message was dropped.
+    /// Best-effort topic and no room: the message was dropped.
     Dropped,
     /// The peer was (or is now, being too slow) disconnected.
     Disconnected,
@@ -191,12 +162,27 @@ enum Dial {
     /// established (e.g. it is already connected through another
     /// connection).
     Rejected(PeerId),
-    /// Connection or handshake failure, or a refusal based on what the
-    /// responder claimed before authenticating. Nothing unauthenticated is
-    /// remembered: a man in the middle must not be able to stop or suppress
-    /// future dials (e.g. by echoing our own Hello, or by claiming to be a
-    /// peer we are already connected to).
+    /// Connection or handshake failure, an unexpected identity, or a
+    /// refusal based on what the responder claimed before authenticating.
+    /// Nothing unauthenticated is remembered: a man in the middle must not
+    /// be able to stop or suppress future dials (e.g. by echoing our own
+    /// Hello, or by claiming to be a peer we are already connected to).
     Failed,
+}
+
+/// The connections that count against `max_peers` and the inbound limits:
+/// all but those of priority peers, which have reserved slots.
+fn regular<'a>(
+    peers: &'a BTreeMap<PeerId, Arc<Conn>>,
+    priority: &'a BTreeSet<PeerId>,
+) -> impl Iterator<Item = &'a Arc<Conn>> + 'a {
+    peers.iter().filter(|(id, _)| !priority.contains(*id)).map(|(_, c)| c)
+}
+
+/// Whether a read error is the peer's fault (garbage, oversize, bad tag,
+/// unknown frame kind) rather than a closed socket or a timeout.
+fn is_violation(e: &WireError) -> bool {
+    !matches!(e, WireError::Io(_))
 }
 
 struct Shared {
@@ -207,6 +193,14 @@ struct Shared {
     /// Peer slots inbound connections may use: `max_peers` minus the slots
     /// reserved for dialing bootstrap peers.
     max_inbound: usize,
+    /// Maps addresses to hosts, leaving out exempt addresses.
+    hosts: Hosts,
+    /// Peers with reserved slots (see `NetworkConfig::priority_peers`).
+    priority: Mutex<BTreeSet<PeerId>>,
+    reputation: Mutex<Reputation>,
+    handshake_rate: Mutex<HandshakeRate>,
+    /// Bytes queued for all peers together.
+    budget: Arc<Budget>,
     pending_by_host: PendingByHost,
     /// Serialises "change `peers` + notify the handler" so that connect and
     /// disconnect notifications for a peer are delivered in order.
@@ -219,23 +213,34 @@ struct Shared {
     tasks: Mutex<Vec<JoinHandle<()>>>,
 }
 
+// Lock order: `events` → `peers` → {`priority`, `reputation`} (the last two
+// are never held together, nor while taking any other lock).
 impl Shared {
-    /// `bootstrap_peers` is the number of distinct addresses we dial: up to
-    /// half of `max_peers` is kept free of inbound connections for them, so
-    /// that inbound peers (identities cost nothing) can never eclipse the
-    /// node by leaving it no room to reach the peers its operator chose.
+    /// `dials` is the number of distinct addresses we dial that are not
+    /// expected to reach a priority peer: up to half of `max_peers` is kept
+    /// free of inbound connections for them, so that inbound peers
+    /// (identities cost nothing) can never eclipse the node by leaving it no
+    /// room to reach the peers its operator chose.
     fn new(
         config: NetworkConfig,
         local: LocalIdentity,
         handler: Arc<dyn NetworkHandler>,
-        bootstrap_peers: usize,
+        dials: usize,
     ) -> Self {
-        let reserved = bootstrap_peers.min(config.max_peers / 2);
+        let reserved = dials.min(config.max_peers / 2);
         Self {
             local,
             handler,
             peers: Mutex::new(BTreeMap::new()),
             max_inbound: config.max_peers.saturating_sub(reserved),
+            hosts: Hosts::new(&config.host_limit_exempt),
+            priority: Mutex::new(config.priority_peers.clone()),
+            reputation: Mutex::new(Reputation::default()),
+            handshake_rate: Mutex::new(HandshakeRate::new(
+                config.handshakes_per_host_per_minute,
+                config.handshake_burst_per_host,
+            )),
+            budget: Budget::new(config.max_queue_bytes_total),
             pending_by_host: Arc::new(Mutex::new(BTreeMap::new())),
             events: Mutex::new(()),
             disconnects: watch::Sender::new(0),
@@ -262,6 +267,14 @@ impl Shared {
         lock(&self.peers).len()
     }
 
+    fn is_banned(&self, peer: &PeerId) -> bool {
+        lock(&self.reputation).is_peer_banned(peer, Instant::now())
+    }
+
+    fn has_priority_peers(&self) -> bool {
+        !lock(&self.priority).is_empty()
+    }
+
     /// Call into the handler, containing a panic (a bug in the node, which
     /// a peer may be able to trigger) so that it can neither kill a dial
     /// loop nor abort our bookkeeping halfway. Returns `false` on a panic.
@@ -269,28 +282,44 @@ impl Shared {
         catch_unwind(AssertUnwindSafe(|| call(&*self.handler))).is_ok()
     }
 
-    /// Room for one more inbound connection from `host`?
+    /// Room for one more regular (non-priority) inbound connection from
+    /// `host`?
     fn inbound_room(
         &self,
         peers: &BTreeMap<PeerId, Arc<Conn>>,
+        priority: &BTreeSet<PeerId>,
         host: Option<Host>,
     ) -> Result<(), &'static str> {
-        if peers.values().filter(|c| c.inbound).count() >= self.max_inbound {
+        if regular(peers, priority).filter(|c| c.inbound).count() >= self.max_inbound {
             return Err("too many inbound peers");
         }
         if host.is_some()
-            && peers.values().filter(|c| c.host == host).count() >= MAX_INBOUND_PER_HOST
+            && regular(peers, priority).filter(|c| c.host == host).count()
+                >= self.config.max_inbound_per_host
         {
             return Err("too many peers from this host");
         }
         Ok(())
     }
 
-    /// Cheap check before any handshake work: could an inbound connection
-    /// from `host` be admitted right now?
+    /// Cheap check before any handshake work: could a regular inbound
+    /// connection from `host` be admitted right now?
     fn may_accept(&self, host: Option<Host>) -> bool {
         let peers = lock(&self.peers);
-        peers.len() < self.config.max_peers && self.inbound_room(&peers, host).is_ok()
+        let priority = lock(&self.priority);
+        regular(&peers, &priority).count() < self.config.max_peers
+            && self.inbound_room(&peers, &priority, host).is_ok()
+    }
+
+    /// First look at a new inbound connection, before reading a byte: is its
+    /// host banned or over its connection rate? Exempt hosts always pass.
+    fn screen(&self, host: Option<Host>) -> bool {
+        let Some(h) = host else { return true };
+        let now = Instant::now();
+        if lock(&self.reputation).is_host_banned(host, now) {
+            return false;
+        }
+        lock(&self.handshake_rate).allow(h, now)
     }
 
     /// Count an inbound handshake against its host; `None` if the host
@@ -299,7 +328,7 @@ impl Shared {
         if let Some(h) = host {
             let mut pending = lock(&self.pending_by_host);
             let n = pending.entry(h).or_insert(0);
-            if *n >= MAX_PENDING_HANDSHAKES_PER_HOST {
+            if *n >= self.config.max_pending_handshakes_per_host {
                 return None;
             }
             *n = n.saturating_add(1);
@@ -310,12 +339,13 @@ impl Shared {
     /// May a connection to `peer`, dialed by `initiator` (from `host`, for
     /// an inbound connection), be added?
     ///
-    /// Returns the connection it would replace, if any. Two connections to
-    /// the same peer can appear when both sides dial each other at once;
-    /// both sides then keep the one dialed by the smaller `PeerId`, so they
-    /// agree without talking. A second connection in the same direction is a
-    /// duplicate and is refused. A new inbound peer must also fit the
-    /// inbound and per-host limits.
+    /// Returns the connection it would replace, if any. Banned peers are
+    /// refused. Two connections to the same peer can appear when both sides
+    /// dial each other at once; both sides then keep the one dialed by the
+    /// smaller `PeerId`, so they agree without talking. A second connection
+    /// in the same direction is a duplicate and is refused. A new priority
+    /// peer is always admitted (it has a reserved slot); any other new peer
+    /// must fit `max_peers` and, if inbound, the inbound and per-host limits.
     fn admission(
         &self,
         peers: &BTreeMap<PeerId, Arc<Conn>>,
@@ -326,6 +356,9 @@ impl Shared {
         if self.shutdown.is_triggered() {
             return Err("shutting down");
         }
+        if self.is_banned(peer) {
+            return Err("banned");
+        }
         if let Some(existing) = peers.get(peer) {
             let preferred = (*peer).min(self.local.peer_id());
             return if existing.initiator != *initiator && *initiator == preferred {
@@ -334,11 +367,15 @@ impl Shared {
                 Err("duplicate connection")
             };
         }
-        if peers.len() >= self.config.max_peers {
+        let priority = lock(&self.priority);
+        if priority.contains(peer) {
+            return Ok(None);
+        }
+        if regular(peers, &priority).count() >= self.config.max_peers {
             return Err("too many peers");
         }
         if *initiator != self.local.peer_id() {
-            self.inbound_room(peers, host)?;
+            self.inbound_room(peers, &priority, host)?;
         }
         Ok(None)
     }
@@ -354,24 +391,25 @@ impl Shared {
         self.admission(&peers, peer, initiator, host).map(|_| ()).map_err(HandshakeError::Rejected)
     }
 
-    /// Add an authenticated connection and announce new peers. `host` is
-    /// the remote host of an inbound connection (ignored for outbound ones).
+    /// Add an authenticated connection and announce new peers. `remote` is
+    /// the host of the peer's address (in either direction).
     fn register(
         &self,
         peer: PeerId,
         initiator: PeerId,
-        host: Option<Host>,
+        remote: Option<Host>,
     ) -> Result<Arc<Conn>, HandshakeError> {
         let _events = lock(&self.events);
         let mut peers = lock(&self.peers);
         let replaced =
-            self.admission(&peers, &peer, &initiator, host).map_err(HandshakeError::Rejected)?;
+            self.admission(&peers, &peer, &initiator, remote).map_err(HandshakeError::Rejected)?;
         let inbound = initiator != self.local.peer_id();
         let conn = Arc::new(Conn {
             id: self.next_conn_id.fetch_add(1, Ordering::Relaxed),
             initiator,
             inbound,
-            host: if inbound { host } else { None },
+            host: if inbound { remote } else { None },
+            remote_host: remote,
             queue: OutboundQueue::new(
                 self.config.max_queue_bytes_per_peer,
                 self.config.max_queue_messages_per_peer,
@@ -412,16 +450,96 @@ impl Shared {
         }
     }
 
-    /// Hand a message to a peer's writer, applying the slow-peer policy.
-    fn enqueue(&self, conn: &Conn, topic: Topic, payload: Bytes) -> Enqueued {
-        match conn.queue.push(topic, payload) {
-            Ok(()) => Enqueued::Queued,
-            Err(PushError::Full) if topic == Topic::Transactions => Enqueued::Dropped,
-            Err(PushError::Full) => {
-                conn.close();
-                Enqueued::Disconnected
+    /// Close the current connection to `peer`, if any.
+    fn disconnect(&self, peer: &PeerId) {
+        let conn = lock(&self.peers).get(peer).cloned();
+        if let Some(conn) = conn {
+            conn.close();
+        }
+    }
+
+    /// Apply a misbehaviour report. Once the peer's penalty reaches the
+    /// threshold it is banned with its host and disconnected. Priority
+    /// peers are never banned automatically.
+    fn report(&self, peer: &PeerId, reason: Misbehaviour) {
+        if lock(&self.priority).contains(peer) {
+            return;
+        }
+        let host = lock(&self.peers).get(peer).and_then(|c| c.remote_host);
+        let now = Instant::now();
+        let ban_for = self.config.ban_duration;
+        if lock(&self.reputation).report(*peer, host, reason, now, ban_for) {
+            // Admission refuses the peer from now on, so no connection can
+            // slip in between the ban and this.
+            self.disconnect(peer);
+        }
+    }
+
+    /// Ban `peer` (and its host, if known) for `duration`, and disconnect it.
+    fn ban(&self, peer: &PeerId, duration: Duration) {
+        let host = lock(&self.peers).get(peer).and_then(|c| c.remote_host);
+        let now = Instant::now();
+        lock(&self.reputation).ban(*peer, host, ban_end(now, duration), now);
+        self.disconnect(peer);
+    }
+
+    /// Reserve room for a `len`-byte message in the global outbound budget.
+    ///
+    /// When the budget is exhausted, a `Transactions` message is not
+    /// queued (`None`; gossip is best effort). For any other topic the peer
+    /// with the largest backlog, i.e. the slowest reader holding the most
+    /// memory, is disconnected (which frees its queue) until the message
+    /// fits; `None` only if nobody is left to disconnect. A message that
+    /// fits no peer's queue never causes a disconnect here.
+    fn charge(&self, topic: Topic, len: usize) -> Option<Arc<Charge>> {
+        if len > self.config.max_queue_bytes_per_peer {
+            return None;
+        }
+        loop {
+            if let Some(charge) = self.budget.try_charge(len) {
+                return Some(charge);
             }
+            if topic == Topic::Transactions {
+                return None;
+            }
+            // Each round closes a connection with a non-empty queue, which
+            // empties it, so this ends after at most one round per peer.
+            let slowest = lock(&self.peers)
+                .values()
+                .map(|c| (c.queue.queued_bytes(), c))
+                .filter(|(bytes, _)| *bytes > 0)
+                .max_by_key(|(bytes, _)| *bytes)
+                .map(|(_, c)| c.clone());
+            slowest?.close();
+        }
+    }
+
+    /// The slow-peer policy for a message that does not fit: best-effort
+    /// `Transactions` are dropped, for other topics the peer is disconnected.
+    fn overflow(&self, conn: &Conn, topic: Topic) -> Enqueued {
+        if topic == Topic::Transactions {
+            Enqueued::Dropped
+        } else {
+            conn.close();
+            Enqueued::Disconnected
+        }
+    }
+
+    /// Queue an already charged message for one peer.
+    fn push(&self, conn: &Conn, topic: Topic, payload: Bytes, charge: Arc<Charge>) -> Enqueued {
+        match conn.queue.push(topic, payload, charge) {
+            Ok(()) => Enqueued::Queued,
+            Err(PushError::Full) => self.overflow(conn, topic),
             Err(PushError::Closed) => Enqueued::Disconnected,
+        }
+    }
+
+    /// Hand a message to one peer's writer, applying the global budget and
+    /// the slow-peer policy.
+    fn enqueue(&self, conn: &Conn, topic: Topic, payload: Bytes) -> Enqueued {
+        match self.charge(topic, payload.len()) {
+            Some(charge) => self.push(conn, topic, payload, charge),
+            None => self.overflow(conn, topic),
         }
     }
 
@@ -460,10 +578,12 @@ impl Shared {
                     }
                 }
             };
-            // Cheap rejections first: no handshake work for excess peers,
-            // and no host may hold more than its share of handshake slots.
-            let host = Host::of(addr);
-            if !self.may_accept(host) {
+            // Cheap rejections first, before any handshake work: banned
+            // hosts, hosts over their connection rate, excess peers (unless
+            // the caller may be a priority peer, which is only known after
+            // flight 1), and hosts holding their share of handshake slots.
+            let host = self.hosts.of(addr);
+            if !self.screen(host) || (!self.may_accept(host) && !self.has_priority_peers()) {
                 drop(stream);
                 continue;
             }
@@ -492,9 +612,11 @@ impl Shared {
         let result = async {
             let hello = self.step(deadline, responder_start(&mut stream, local)).await?;
             let remote = hello.remote_id();
-            // Admission is decided after flight 2 on purpose: the initiator
-            // then learns who we are and, if it is a duplicate, aborts by
-            // itself. Excess peers were already turned away in `accept_loop`.
+            // Before any expensive work, refuse banned identities, duplicates
+            // and, when the node is full, everybody but priority peers. The
+            // identity is only claimed so far; the binding decision follows
+            // once it is authenticated.
+            self.precheck(&remote, &remote, host)?;
             let verified = self.step(deadline, hello.respond(&mut stream, local)).await?;
             self.precheck(&remote, &remote, host)?;
             self.step(deadline, verified.confirm(&mut stream, local)).await
@@ -508,11 +630,15 @@ impl Shared {
         }
     }
 
-    async fn dial_loop(self: Arc<Self>, addr: SocketAddr) {
+    /// Keep dialing `addr` until shutdown. With `expected`, only a peer
+    /// that authenticates as that identity is admitted.
+    async fn dial_loop(self: Arc<Self>, addr: SocketAddr, expected: Option<PeerId>) {
         let min = self.config.reconnect_backoff_min;
         let max = self.config.reconnect_backoff_max;
         let mut backoff = min;
-        let mut known: Option<PeerId> = None;
+        // The identity behind the address once it has authenticated (or the
+        // configured one): no need to dial while it is connected anyway.
+        let mut known = expected;
         loop {
             if self.shutdown.is_triggered() {
                 return;
@@ -531,7 +657,7 @@ impl Shared {
                 }
                 continue;
             }
-            let had_session = match self.dial_once(addr).await {
+            let had_session = match self.dial_once(addr, expected).await {
                 Dial::Connected(id) => {
                     known = Some(id);
                     true
@@ -556,7 +682,7 @@ impl Shared {
         }
     }
 
-    async fn dial_once(self: &Arc<Self>, addr: SocketAddr) -> Dial {
+    async fn dial_once(self: &Arc<Self>, addr: SocketAddr, expected: Option<PeerId>) -> Dial {
         let connect = timeout(self.config.connect_timeout, TcpStream::connect(addr));
         let mut stream = tokio::select! {
             biased;
@@ -579,15 +705,24 @@ impl Shared {
             return Dial::Failed;
         };
         // The identity in flight 2 is not authenticated yet: abort early if
-        // it could not be admitted, but do not remember it.
-        if self.precheck(&pending.remote_id(), &local_id, None).is_err() {
+        // it is not the one expected at this address or could not be
+        // admitted, but do not remember it.
+        let claimed = pending.remote_id();
+        if expected.is_some_and(|id| id != claimed)
+            || self.precheck(&claimed, &local_id, None).is_err()
+        {
             return Dial::Failed;
         }
         let Ok(est) = self.step(deadline, pending.finish(&mut stream, &self.local)).await else {
             return Dial::Failed;
         };
         let peer = est.peer_id;
-        match self.register(peer, local_id, None) {
+        // The signature binds the identity claimed in flight 2; checked
+        // again so that a wrong identity can never be admitted.
+        if expected.is_some_and(|id| id != peer) {
+            return Dial::Failed;
+        }
+        match self.register(peer, local_id, self.hosts.of(addr)) {
             Ok(conn) => {
                 self.run_connection(stream, est, conn).await;
                 Dial::Connected(peer)
@@ -639,7 +774,13 @@ impl Shared {
                     }
                 }
                 // Garbage, oversize, bad tag, idle or closed socket: drop.
-                Err(_) => return,
+                // Protocol violations also count against the reputation.
+                Err(e) => {
+                    if is_violation(&e) {
+                        self.report(&peer, Misbehaviour::Invalid);
+                    }
+                    return;
+                }
             }
         }
     }
@@ -754,17 +895,21 @@ impl NetworkService {
             TcpListener::bind(addr).await.map_err(|source| StartError::Bind { addr, source })?;
         let local_addr =
             listener.local_addr().map_err(|source| StartError::Bind { addr, source })?;
-        let bootstrap: BTreeSet<SocketAddr> = config
-            .bootstrap_peers
-            .iter()
-            .copied()
-            .filter(|a| !is_own_address(*a, local_addr))
-            .collect();
+        // Every address to dial, with the identity expected there (if any).
+        let mut dials: BTreeMap<SocketAddr, Option<PeerId>> =
+            config.bootstrap_peers.iter().map(|a| (*a, None)).collect();
+        dials.extend(config.bootstrap_peer_ids.iter().map(|(a, id)| (*a, Some(*id))));
+        dials.retain(|a, _| !is_own_address(*a, local_addr));
+        // Priority peers have reserved slots of their own.
+        let regular_dials = dials
+            .values()
+            .filter(|id| id.is_none_or(|id| !config.priority_peers.contains(&id)))
+            .count();
 
-        let shared = Arc::new(Shared::new(config, local, handler, bootstrap.len()));
+        let shared = Arc::new(Shared::new(config, local, handler, regular_dials));
         shared.spawn(shared.clone().accept_loop(listener));
-        for addr in bootstrap {
-            shared.spawn(shared.clone().dial_loop(addr));
+        for (addr, expected) in dials {
+            shared.spawn(shared.clone().dial_loop(addr, expected));
         }
         Ok(Arc::new(Self { shared, local_addr }))
     }
@@ -772,6 +917,32 @@ impl NetworkService {
     /// The address the listener is bound to (resolves port `0`).
     pub fn local_addr(&self) -> SocketAddr {
         self.local_addr
+    }
+
+    /// Replace the priority peers (see
+    /// [`NetworkConfig::priority_peers`]), e.g. when the validator set
+    /// changes. Connections are kept either way; a peer that loses priority
+    /// counts against the limits again for later admissions. Dial targets
+    /// are not changed.
+    pub fn set_priority_peers(&self, peers: impl IntoIterator<Item = PeerId>) {
+        *lock(&self.shared.priority) = peers.into_iter().collect();
+    }
+
+    /// Ban `peer` for `duration` (at most [`crate::MAX_BAN_DURATION`]).
+    ///
+    /// The peer is disconnected now. Until the ban ends, its handshakes are
+    /// refused in both directions, and so are inbound connections from its
+    /// host (IPv4 address or IPv6 /64) if that is known: the peer is
+    /// connected, or was reported while connected. Hosts in
+    /// [`NetworkConfig::host_limit_exempt`] are never banned. A longer ban
+    /// already in place is kept. Applies to priority peers too.
+    pub fn ban(&self, peer: &PeerId, duration: Duration) {
+        self.shared.ban(peer, duration);
+    }
+
+    /// Whether `peer` is banned right now.
+    pub fn is_banned(&self, peer: &PeerId) -> bool {
+        self.shared.is_banned(peer)
     }
 
     /// Stop accepting and dialing, close every connection (the handler gets
@@ -801,6 +972,18 @@ impl NetworkService {
         }
         Ok(())
     }
+
+    /// Bytes queued for `peer`.
+    #[cfg(test)]
+    pub(crate) fn queued_bytes(&self, peer: &PeerId) -> usize {
+        lock(&self.shared.peers).get(peer).map_or(0, |c| c.queue.queued_bytes())
+    }
+
+    /// Bytes queued for all peers (the global budget in use).
+    #[cfg(test)]
+    pub(crate) fn outbound_bytes(&self) -> usize {
+        self.shared.budget.used()
+    }
 }
 
 impl Drop for NetworkService {
@@ -821,21 +1004,40 @@ impl fmt::Debug for NetworkService {
 
 impl Network for NetworkService {
     /// Queue `payload` for every connected peer. There are no per-topic
-    /// subscriptions: every peer receives every topic. Peers whose queue is
+    /// subscriptions: every peer receives every topic. The payload is
+    /// charged to the global outbound budget once. Peers whose queue is
     /// full lose `Transactions` messages and are disconnected for other
-    /// topics.
+    /// topics; see [`NetworkConfig::max_queue_bytes_total`] for what happens
+    /// when the global budget is exhausted.
     fn broadcast(&self, topic: Topic, payload: Bytes) -> Result<(), NetworkError> {
         self.check_outgoing(topic, &payload)?;
         let conns: Vec<Arc<Conn>> = lock(&self.shared.peers).values().cloned().collect();
+        if conns.is_empty() {
+            return Ok(());
+        }
+        let charge = self.shared.charge(topic, payload.len());
         for conn in conns {
-            self.shared.enqueue(&conn, topic, payload.clone());
+            match &charge {
+                Some(charge) => {
+                    self.shared.push(&conn, topic, payload.clone(), charge.clone());
+                }
+                // Fits no queue: the per-peer slow-peer policy applies.
+                None if payload.len() > self.shared.config.max_queue_bytes_per_peer => {
+                    self.shared.overflow(&conn, topic);
+                }
+                // No room in the global budget (even after disconnecting the
+                // slowest peers, for topics other than `Transactions`).
+                None => {}
+            }
         }
         Ok(())
     }
 
-    /// Queue `payload` for one peer. A full queue drops a `Transactions`
-    /// message (still `Ok`) and disconnects the peer for other topics
-    /// (`NotConnected`).
+    /// Queue `payload` for one peer. A message that does not fit (the
+    /// peer's queue or the global budget) is dropped for `Transactions`
+    /// (still `Ok`); for other topics the peer is disconnected
+    /// (`NotConnected`) unless slower peers can be disconnected to make
+    /// room in the global budget.
     fn send(&self, peer: PeerId, topic: Topic, payload: Bytes) -> Result<(), NetworkError> {
         self.check_outgoing(topic, &payload)?;
         let conn = lock(&self.shared.peers).get(&peer).cloned();
@@ -852,6 +1054,15 @@ impl Network for NetworkService {
 
     fn local_peer_id(&self) -> PeerId {
         self.shared.local.peer_id()
+    }
+
+    /// Lower `peer`'s reputation. Penalties (5 points for
+    /// [`Misbehaviour::Useless`], 25 for [`Misbehaviour::Invalid`], 100 for
+    /// [`Misbehaviour::Malicious`]) decay by one point per second; at 100
+    /// points the peer is disconnected and banned with its host for
+    /// [`NetworkConfig::ban_duration`]. Ignored for priority peers.
+    fn report_peer(&self, peer: &PeerId, reason: Misbehaviour) {
+        self.shared.report(peer, reason);
     }
 }
 
@@ -977,28 +1188,16 @@ mod tests {
     }
 
     fn host(addr: &str) -> Option<Host> {
-        Host::of(addr.parse().unwrap())
-    }
-
-    #[test]
-    fn hosts_group_ipv6_by_prefix_and_exempt_default_loopback() {
-        assert_eq!(host("10.0.0.1:1"), Some(Host::V4(Ipv4Addr::new(10, 0, 0, 1))));
-        assert_ne!(host("10.0.0.1:1"), host("10.0.0.2:1"));
-        assert_eq!(host("10.0.0.1:1"), host("10.0.0.1:2"), "the port does not matter");
-        assert_eq!(host("[::ffff:10.0.0.1]:1"), host("10.0.0.1:1"), "IPv4-mapped");
-        assert_eq!(host("[2001:db8:1:2::1]:1"), host("[2001:db8:1:2:ffff::9]:1"), "same /64");
-        assert_ne!(host("[2001:db8:1:2::1]:1"), host("[2001:db8:1:3::1]:1"));
-        assert_eq!(host("127.0.0.1:1"), None);
-        assert_eq!(host("[::1]:1"), None);
-        assert_eq!(host("[::ffff:127.0.0.1]:1"), None);
-        assert!(host("127.0.0.2:1").is_some(), "only the default loopback address is exempt");
+        let config = NetworkConfig::new(SocketAddr::from(([127, 0, 0, 1], 0)), 1);
+        Hosts::new(&config.host_limit_exempt).of(addr.parse().unwrap())
     }
 
     #[test]
     fn inbound_peers_are_limited_per_host() {
         let (s, _, me, _, _) = shared(10);
         let attacker = host("10.0.0.1:1");
-        for n in 0..MAX_INBOUND_PER_HOST {
+        let per_host = s.config.max_inbound_per_host;
+        for n in 0..per_host {
             let p = peer(0x10 + n as u8);
             s.register(p, p, attacker).unwrap();
         }
@@ -1015,7 +1214,7 @@ mod tests {
         s.register(extra, extra, other).unwrap();
         s.register(peer(0x21), peer(0x21), None).unwrap();
         s.register(peer(0x22), me, attacker).unwrap();
-        assert_eq!(s.peer_count(), MAX_INBOUND_PER_HOST + 3);
+        assert_eq!(s.peer_count(), per_host + 3);
     }
 
     #[test]
@@ -1057,8 +1256,8 @@ mod tests {
     fn pending_handshakes_are_limited_per_host_and_released() {
         let (s, _, _, _, _) = shared(10);
         let h = host("10.0.0.1:1");
-        let slots: Vec<_> =
-            (0..MAX_PENDING_HANDSHAKES_PER_HOST).map(|_| s.pending_slot(h).unwrap()).collect();
+        let per_host = s.config.max_pending_handshakes_per_host;
+        let slots: Vec<_> = (0..per_host).map(|_| s.pending_slot(h).unwrap()).collect();
         assert!(s.pending_slot(h).is_none());
         assert!(s.pending_slot(host("10.0.0.2:1")).is_some());
         let exempt: Vec<_> = (0..10).map(|_| s.pending_slot(None).unwrap()).collect();
@@ -1066,6 +1265,100 @@ mod tests {
         drop(slots);
         assert!(lock(&s.pending_by_host).is_empty(), "entries do not outlive handshakes");
         assert!(s.pending_slot(h).is_some());
+    }
+
+    #[test]
+    fn priority_peers_use_reserved_slots() {
+        let (s, _, me, _, _) = shared(1);
+        let attacker = host("10.0.0.1:1");
+        s.register(peer(1), peer(1), attacker).unwrap();
+        assert!(!s.may_accept(None) && !s.has_priority_peers());
+        assert!(s.register(peer(2), peer(2), None).is_err());
+        assert!(s.register(peer(3), me, None).is_err());
+
+        *lock(&s.priority) = [peer(2), peer(3), peer(4)].into();
+        assert!(s.has_priority_peers());
+        // Beyond `max_peers`, inbound or outbound, and the per-host limit.
+        s.register(peer(2), peer(2), attacker).unwrap();
+        s.register(peer(3), me, None).unwrap();
+        s.register(peer(4), peer(4), attacker).unwrap();
+        assert_eq!(s.peer_count(), 4);
+        // Priority peers do not use up regular slots: when the regular peer
+        // leaves, a regular peer may take its place.
+        let regular_conn = lock(&s.peers).get(&peer(1)).cloned().unwrap();
+        s.unregister(peer(1), regular_conn.id, true);
+        assert!(s.may_accept(attacker));
+        s.register(peer(5), peer(5), attacker).unwrap();
+        assert!(s.register(peer(6), peer(6), None).is_err());
+        // Duplicates of a priority peer are still refused.
+        assert!(s.register(peer(2), peer(2), None).is_err());
+    }
+
+    /// No writer tasks run here, so queues never drain.
+    #[test]
+    fn global_budget_disconnects_the_slowest_peer() {
+        let (s, events, me, _, _) = shared(10);
+        let mut config = s.config.clone();
+        config.max_queue_bytes_per_peer = 100;
+        config.max_queue_bytes_total = 150;
+        let s = Shared::new(config, LocalIdentity::new(Keypair::from_seed(&[1; 32]), 1), events, 0);
+        let (a, b, c) = (peer(1), peer(2), peer(3));
+        let [ca, cb, cc] = [a, b, c].map(|p| s.register(p, me, None).unwrap());
+        let msg = |n: usize| Bytes::from(vec![0u8; n]);
+
+        assert_eq!(s.enqueue(&ca, Topic::Sync, msg(90)), Enqueued::Queued);
+        assert_eq!(s.enqueue(&cb, Topic::Sync, msg(40)), Enqueued::Queued);
+        assert_eq!(s.budget.used(), 130);
+        // Gossip never pushes anybody out.
+        assert_eq!(s.enqueue(&cc, Topic::Transactions, msg(30)), Enqueued::Dropped);
+        assert!(!ca.closed.is_triggered() && !cb.closed.is_triggered());
+        // Any other topic disconnects the peer with the largest backlog.
+        assert_eq!(s.enqueue(&cc, Topic::Consensus, msg(30)), Enqueued::Queued);
+        assert!(ca.closed.is_triggered(), "a was furthest behind");
+        assert!(!cb.closed.is_triggered() && !cc.closed.is_triggered());
+        assert_eq!(s.budget.used(), 70);
+        // A broadcast payload is charged once.
+        let charge = s.charge(Topic::Sync, 50).unwrap();
+        assert_eq!(s.push(&cb, Topic::Sync, msg(50), charge.clone()), Enqueued::Queued);
+        assert_eq!(s.push(&cc, Topic::Sync, msg(50), charge), Enqueued::Queued);
+        assert_eq!(s.budget.used(), 120);
+        // If the target itself is the slowest, it is the one disconnected.
+        assert_eq!(cb.queue.queued_bytes(), 90);
+        assert_eq!(s.enqueue(&cb, Topic::Consensus, msg(40)), Enqueued::Disconnected);
+        assert!(cb.closed.is_triggered() && !cc.closed.is_triggered());
+        // A message larger than any queue disconnects nobody else.
+        assert_eq!(s.enqueue(&cc, Topic::Transactions, msg(101)), Enqueued::Dropped);
+        assert!(!cc.closed.is_triggered());
+    }
+
+    #[test]
+    fn reports_ban_by_identity_and_host() {
+        let (s, events, _, _, _) = shared(10);
+        let attacker = host("10.0.0.1:1");
+        let conn = s.register(peer(1), peer(1), attacker).unwrap();
+        events.take();
+        for _ in 0..3 {
+            s.report(&peer(1), Misbehaviour::Invalid);
+        }
+        assert!(!conn.closed.is_triggered() && !s.is_banned(&peer(1)));
+        s.report(&peer(1), Misbehaviour::Invalid);
+        assert!(conn.closed.is_triggered(), "banned peers are disconnected");
+        assert!(s.is_banned(&peer(1)));
+        assert!(!s.screen(attacker), "and their host is refused");
+        assert!(s.screen(host("10.0.0.2:1")) && s.screen(None));
+        s.unregister(peer(1), conn.id, true);
+        assert!(s.precheck(&peer(1), &peer(1), host("10.0.0.2:1")).is_err());
+
+        // Priority peers are not banned by reports, only explicitly.
+        *lock(&s.priority) = [peer(2)].into();
+        let conn = s.register(peer(2), peer(2), None).unwrap();
+        s.report(&peer(2), Misbehaviour::Malicious);
+        assert!(!conn.closed.is_triggered() && !s.is_banned(&peer(2)));
+        s.ban(&peer(2), Duration::from_secs(60));
+        assert!(conn.closed.is_triggered() && s.is_banned(&peer(2)));
+        // Explicit bans of disconnected peers work too.
+        s.ban(&peer(3), Duration::from_secs(60));
+        assert!(s.register(peer(3), peer(3), None).is_err());
     }
 
     /// Panicking handler callbacks are contained.

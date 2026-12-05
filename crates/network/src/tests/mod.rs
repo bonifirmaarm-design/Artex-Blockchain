@@ -5,6 +5,7 @@
 
 mod handshake;
 mod hardening;
+mod policy;
 mod tcp;
 
 use crate::handshake::LocalIdentity;

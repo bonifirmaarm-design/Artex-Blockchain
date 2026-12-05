@@ -5,7 +5,7 @@ use super::{CHAIN, identity, key, within};
 use crate::cipher::{CipherError, SessionKeys};
 use crate::handshake::{
     AUTH_FRAME_LEN, Established, FLIGHT2_LEN, HELLO_LEN, HandshakeError, Hello, LocalIdentity,
-    PROTOCOL_VERSION, initiate, peer_id_of, respond, transcript,
+    PROTOCOL_VERSION, initiate, offload, peer_id_of, respond, transcript,
 };
 use crate::wire::{
     Frame, WireError, open_frame, parse_frame, read_body, read_len, read_plain_exact,
@@ -539,4 +539,18 @@ async fn hello_roundtrip_and_strict_length() {
     let mut longer = bytes.clone();
     longer.push(0);
     assert!(Hello::decode(&longer).is_err());
+}
+
+/// Handshake crypto runs on the blocking pool, not on the thread that
+/// drives the connection, and a panic there is contained.
+#[tokio::test]
+async fn crypto_runs_on_the_blocking_pool() {
+    let caller = std::thread::current().id();
+    let worker = offload(|| Ok(std::thread::current().id())).await.unwrap();
+    assert_ne!(caller, worker);
+    let panicked: Result<(), _> = offload(|| panic!("bug in the crypto")).await;
+    assert!(matches!(panicked, Err(HandshakeError::Worker)));
+    // A full handshake still works on a single-threaded runtime.
+    let (ri, rr) = pair(identity(1), identity(2)).await;
+    assert_eq!(ri.unwrap().transcript, rr.unwrap().transcript);
 }
