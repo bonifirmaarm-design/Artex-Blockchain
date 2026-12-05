@@ -157,8 +157,40 @@ pub struct RunningNode {
     producing: bool,
     stop: watch::Sender<bool>,
     tasks: Vec<JoinHandle<()>>,
-    /// References to the storage held by `node` itself.
-    storage_refs: usize,
+    /// References to the shared components held by `node` itself, taken
+    /// before anything else cloned them.
+    baseline: Refs,
+}
+
+/// Strong counts of the components that (directly or not) own the database.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Refs {
+    storage: usize,
+    pool: usize,
+    gossip_pool: usize,
+    app: usize,
+    network: usize,
+}
+
+impl Refs {
+    fn of(node: &Node) -> Self {
+        Self {
+            storage: Arc::strong_count(&node.storage),
+            pool: Arc::strong_count(&node.pool),
+            gossip_pool: Arc::strong_count(&node.gossip_pool),
+            app: Arc::strong_count(&node.app),
+            network: Arc::strong_count(&node.network),
+        }
+    }
+
+    /// Whether some background job still holds a component.
+    fn above(self, baseline: Self) -> bool {
+        self.storage > baseline.storage
+            || self.pool > baseline.pool
+            || self.gossip_pool > baseline.gossip_pool
+            || self.app > baseline.app
+            || self.network > baseline.network
+    }
 }
 
 impl core::fmt::Debug for RunningNode {
@@ -255,10 +287,12 @@ impl RunningNode {
             }
         }
         // Blocking jobs already running (a block import, a proposal being
-        // built) still hold the storage; let them finish.
+        // built) still hold the storage, directly or through the pool, the
+        // application or the network handler; let them finish so that the
+        // database is closed when this returns.
         let now = tokio::time::Instant::now();
         let deadline = now.checked_add(TASK_SHUTDOWN_GRACE).unwrap_or(now);
-        while Arc::strong_count(&self.node.storage) > self.storage_refs {
+        while Refs::of(&self.node).above(self.baseline) {
             if tokio::time::Instant::now() >= deadline {
                 tracing::warn!("background jobs still hold the database after shutdown");
                 break;
@@ -302,7 +336,7 @@ pub async fn start(node: Node, opts: NodeOptions) -> Result<RunningNode, NodeErr
     let (stop, stop_rx) = watch::channel(false);
     let mut tasks = Vec::new();
     let chain_id = node.genesis.chain_id;
-    let storage_refs = Arc::strong_count(&node.storage);
+    let baseline = Refs::of(&node);
     let validator = active_validator(&node, opts.validator_key.as_ref());
     if opts.network.is_some() && validator.is_some() && opts.wal_dir.is_none() {
         return Err(NodeError::Config("a validator needs a consensus WAL directory".into()));
@@ -401,7 +435,7 @@ pub async fn start(node: Node, opts: NodeOptions) -> Result<RunningNode, NodeErr
         producing,
         stop,
         tasks,
-        storage_refs,
+        baseline,
     })
 }
 
