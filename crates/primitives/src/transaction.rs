@@ -48,17 +48,31 @@ pub struct Transaction {
 }
 
 impl Transaction {
-    /// The signed message: `PQ_TX_TYPE || rlp(tx)`.
-    pub fn signing_payload(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(self.length().saturating_add(1));
+    /// The signed message: `PQ_TX_TYPE || rlp([tx, from, public_key | ""])`.
+    ///
+    /// It is the whole envelope except the signature, so nobody can attach,
+    /// strip or swap the public key of a signed transaction: a changed
+    /// envelope needs a new signature, and the transaction hash is stable.
+    pub fn signing_payload(&self, from: &Address, public_key: Option<&PublicKey>) -> Vec<u8> {
+        let key = MaybeKey(public_key);
+        let payload_length =
+            self.length().saturating_add(from.length()).saturating_add(key.length());
+        let mut out = Vec::with_capacity(
+            alloy_rlp::length_of_length(payload_length)
+                .saturating_add(payload_length)
+                .saturating_add(1),
+        );
         out.push(PQ_TX_TYPE);
+        Header { list: true, payload_length }.encode(&mut out);
         self.encode(&mut out);
+        from.encode(&mut out);
+        key.encode(&mut out);
         out
     }
 
-    /// Keccak-256 of the signing payload.
-    pub fn signing_hash(&self) -> B256 {
-        keccak256(self.signing_payload())
+    /// Keccak-256 of [`Self::signing_payload`].
+    pub fn signing_hash(&self, from: &Address, public_key: Option<&PublicKey>) -> B256 {
+        keccak256(self.signing_payload(from, public_key))
     }
 
     /// Gas price actually paid given the block base fee, or `None` if the
@@ -82,13 +96,11 @@ impl Transaction {
         key: &Keypair,
         attach_public_key: bool,
     ) -> Result<SignedTransaction, TxError> {
-        let signature = key.sign(Domain::Transaction, &self.signing_payload())?;
-        Ok(SignedTransaction {
-            tx: self,
-            from: key.address(),
-            public_key: attach_public_key.then(|| key.public_key()),
-            signature,
-        })
+        let from = key.address();
+        let public_key = attach_public_key.then(|| key.public_key());
+        let signature =
+            key.sign(Domain::Transaction, &self.signing_payload(&from, public_key.as_ref()))?;
+        Ok(SignedTransaction { tx: self, from, public_key, signature })
     }
 }
 
@@ -102,7 +114,7 @@ pub struct SignedTransaction {
     pub from: Address,
     /// Sender public key; mandatory if none is registered on-chain yet.
     pub public_key: Option<PublicKey>,
-    /// ML-DSA-65 signature over [`Transaction::signing_payload`].
+    /// ML-DSA-65 signature over [`SignedTransaction::signing_payload`].
     pub signature: Signature,
 }
 
@@ -138,8 +150,14 @@ impl SignedTransaction {
         if key.address() != self.from {
             return Err(TxError::KeyMismatch(self.from));
         }
-        key.verify(Domain::Transaction, &self.tx.signing_payload(), &self.signature)?;
+        key.verify(Domain::Transaction, &self.signing_payload(), &self.signature)?;
         Ok(())
+    }
+
+    /// The message the signature covers: the envelope without the signature
+    /// (see [`Transaction::signing_payload`]).
+    pub fn signing_payload(&self) -> Vec<u8> {
+        self.tx.signing_payload(&self.from, self.public_key.as_ref())
     }
 
     fn body_payload_len(&self) -> usize {
@@ -352,7 +370,7 @@ mod tests {
     #[test]
     fn hash_differs_from_signing_hash() {
         let stx = sample(Address::ZERO).sign(&key(4), false).unwrap();
-        assert_ne!(stx.hash(), stx.tx.signing_hash());
+        assert_ne!(stx.hash(), keccak256(stx.signing_payload()));
     }
 
     /// Byte mutations applied at `pos` to probe the decoder.
@@ -424,17 +442,12 @@ mod tests {
         assert!(crate::rlp_decode_exact::<SignedTransaction>(&nested).is_err());
     }
 
-    /// PoC for a known issue that cannot be fixed in this crate without a
-    /// hard fork: the signature covers `0x50 || rlp(tx)` only, not whether a
-    /// public key is attached. Anyone who knows the sender's key (it is public
-    /// once registered) can attach it to a later transaction: the signature
-    /// still verifies, the transaction hash changes (the mutated copy wins the
-    /// mempool race against the original, which becomes "replacement
-    /// underpriced"), and execution charges the sender the key-registration
-    /// gas (`PUBLIC_KEY_REGISTRATION`, 31 232 gas) again, part of which goes
-    /// to the proposer as tip. See the audit report for the protocol fix.
+    /// Regression (audit): the signature used to cover `0x50 || rlp(tx)` only,
+    /// so anyone could attach a sender's public (registered) key to a later
+    /// transaction, or strip an attached key, and get a second valid envelope
+    /// under a new hash (charging the sender the key-registration gas again).
+    /// The signed message is now the whole envelope minus the signature.
     #[test]
-    #[ignore = "known issue: the signature does not commit to the attached public key"]
     fn third_party_cannot_attach_a_key_to_a_signed_transaction() {
         let alice = key(1);
         let original = sample(Address::ZERO).sign(&alice, false).unwrap();
@@ -444,6 +457,20 @@ mod tests {
         assert!(
             mutated.verify_with(mutated.public_key.as_ref().unwrap()).is_err(),
             "a third party re-encoded the transaction under a new hash and it still verifies"
+        );
+
+        // Stripping an attached key is caught the same way.
+        let first = sample(Address::ZERO).sign(&alice, true).unwrap();
+        first.verify_with(&alice.public_key()).unwrap();
+        let mut stripped = first.clone();
+        stripped.public_key = None;
+        assert!(stripped.verify_with(&alice.public_key()).is_err());
+
+        // The sender is bound too (a key always maps to one address, but the
+        // payload must not depend on that argument alone).
+        assert_ne!(
+            first.tx.signing_payload(&alice.address(), None),
+            first.tx.signing_payload(&Address::ZERO, None)
         );
     }
 }

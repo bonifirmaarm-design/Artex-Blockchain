@@ -386,8 +386,8 @@ fn transaction_vectors() -> Value {
     let mut out = Vec::new();
     for case in cases() {
         let key = Keypair::from_seed(&case.seed);
-        let payload = case.tx.signing_payload();
         let stx = case.tx.clone().sign(&key, case.attach).expect("sign");
+        let payload = stx.signing_payload();
         stx.verify_with(&key.public_key()).expect("verify");
         let envelope = stx.encode_bytes();
         let back = SignedTransaction::decode_bytes(&envelope).expect("decode");
@@ -401,7 +401,7 @@ fn transaction_vectors() -> Value {
         m.insert("from".into(), json!(hx(key.address())));
         m.insert("attachPublicKey".into(), json!(case.attach));
         m.insert("tx".into(), tx_json(&case.tx, case.input_pattern));
-        m.insert("signingHash".into(), json!(hx(case.tx.signing_hash())));
+        m.insert("signingHash".into(), json!(hx(keccak256(&payload))));
         m.insert("signature".into(), json!(hx(stx.signature.as_bytes())));
         m.insert("envelopeLength".into(), json!(envelope.len()));
         m.insert("hash".into(), json!(hx(stx.hash())));
@@ -613,7 +613,7 @@ fn forgery_vectors() -> Value {
 
     // A MESSAGE-domain signature over the transaction payload.
     let mut wrong_domain = honest.clone();
-    wrong_domain.signature = alice.sign(Domain::Message, &tx.signing_payload()).expect("sign");
+    wrong_domain.signature = alice.sign(Domain::Message, &honest.signing_payload()).expect("sign");
     out.push(("message-domain-signature", wrong_domain, alice.public_key()));
 
     let out: Vec<Value> = out

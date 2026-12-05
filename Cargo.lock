@@ -868,6 +868,7 @@ dependencies = [
  "artex-crypto",
  "artex-interfaces",
  "artex-primitives",
+ "proptest",
  "redb",
  "tempfile",
 ]

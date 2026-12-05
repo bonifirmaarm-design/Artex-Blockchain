@@ -24,10 +24,10 @@ fn keyless_follow_up_is_validated_with_the_pending_key() {
     let follow_up = signed(&alice, body(1, 1), false);
     let hash = admit(&env, follow_up.clone());
 
-    // The executor saw a copy with the key attached...
+    // The executor saw the transaction unchanged (its signature covers the
+    // key attachment), validated against the pending key as if registered.
     let seen = env.executor.seen.lock().unwrap().clone();
-    assert_eq!(seen.last(), Some(&(alice.address(), 1, true)));
-    // ...but the pool keeps the transaction exactly as submitted.
+    assert_eq!(seen.last(), Some(&(alice.address(), 1, false)));
     assert_eq!(env.pool.get(&hash), Some(follow_up));
     assert_eq!(env.pool.pending_count(), 2);
     assert_eq!(env.pool.select(BASE_FEE, u64::MAX, usize::MAX).len(), 2);
@@ -105,21 +105,16 @@ fn follow_up_survives_the_registration_reaching_the_chain() {
 }
 
 #[test]
-fn pending_key_validation_over_estimates_intrinsic_gas() {
-    // Validated as if it registered the key itself, a follow-up with a gas
-    // limit sized for a keyless transaction is refused for now: safe, but
-    // the wallet must retry once the registration is on-chain.
+fn pending_key_validation_charges_keyless_intrinsic_gas() {
+    // Validated in a state where the pending key is registered, a follow-up
+    // sized for a keyless transaction is accepted: by the time it executes,
+    // the registration (a lower nonce) has run.
     let env = pool();
     let alice = key(1);
-    let first = signed(&alice, body(0, 1), true);
-    admit(&env, first.clone());
+    admit(&env, signed(&alice, body(0, 1), true));
     let mut tight = body(1, 1);
     tight.gas_limit = INTRINSIC;
-    let tight = signed(&alice, tight, false);
-    assert_eq!(invalid(env.pool.insert(tight.clone())), "intrinsic gas too low");
-
-    env.commit(&[first]);
-    admit(&env, tight);
+    admit(&env, signed(&alice, tight, false));
 }
 
 #[test]

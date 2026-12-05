@@ -119,8 +119,20 @@ impl Inner {
             .filter_map(|n| queue.and_then(|q| q.txs.get(n)))
             .fold(replaced_size.unwrap_or(0), |acc, t| acc.saturating_add(t.size));
         let own_freed_count = own_drops.len().saturating_add(usize::from(replaced.is_some()));
-        let evictions =
-            self.plan_evictions(config, &sender, own_freed_count, own_freed_bytes, &tx, base_fee)?;
+        // Executable right away: every nonce from the account nonce up to
+        // it is pooled (own drops all have higher nonces, so they do not
+        // matter here).
+        let gap_before = nonce.saturating_sub(account_nonce);
+        let present_before = queue.map_or(0, |q| q.txs.range(account_nonce..nonce).count());
+        let newcomer = Newcomer { tx: &tx, pending: to_u64(present_before) == gap_before };
+        let evictions = self.plan_evictions(
+            config,
+            &sender,
+            own_freed_count,
+            own_freed_bytes,
+            &newcomer,
+            base_fee,
+        )?;
 
         // Every check passed: apply.
         for n in own_drops {
@@ -137,28 +149,36 @@ impl Inner {
 
     /// Which transactions of *other* senders to evict so that the pool, with
     /// `newcomer` added and `freed_*` already given up, fits its global
-    /// limits. Each victim pays strictly less than the newcomer; if that is
-    /// not enough, the newcomer is refused with [`PoolError::Full`].
+    /// limits. If that is not possible, the newcomer is refused with
+    /// [`PoolError::Full`].
+    ///
+    /// Queued transactions cannot execute, so their sender never pays their
+    /// declared fees: they are evicted before any pending one, and a queued
+    /// newcomer never evicts a pending transaction. Within each class a
+    /// victim must pay strictly less than the newcomer. Otherwise gapped
+    /// transactions with a huge declared tip would lock honest ones out of
+    /// the pool at no cost.
     fn plan_evictions(
         &self,
         config: &PoolConfig,
         sender: &Address,
         freed_count: usize,
         freed_bytes: usize,
-        newcomer: &PooledTx,
+        newcomer: &Newcomer<'_>,
         base_fee: u64,
     ) -> Result<Vec<(Address, u64)>, PoolError> {
         let mut count = self.by_hash.len().saturating_sub(freed_count).saturating_add(1);
-        let mut bytes = self.bytes.saturating_sub(freed_bytes).saturating_add(newcomer.size);
+        let mut bytes = self.bytes.saturating_sub(freed_bytes).saturating_add(newcomer.tx.size);
         if count <= config.max_txs && bytes <= config.max_bytes {
             return Ok(Vec::new());
         }
 
         // Candidates are the highest nonce of every other sender, so that
-        // eviction never leaves a gap behind. Cheapest first; among equals,
-        // the most recent arrival goes first.
-        let candidate = |sender: &Address, t: &PooledTx| {
+        // eviction never leaves a gap behind. Queued before pending, then
+        // cheapest first; among equals, the most recent arrival goes first.
+        let candidate = |sender: &Address, t: &PooledTx, pending: bool| {
             Reverse(Candidate {
+                pending,
                 rank: t.rank(base_fee),
                 newest_first: Reverse(t.seq),
                 sender: *sender,
@@ -170,26 +190,28 @@ impl Inner {
             .senders
             .iter()
             .filter(|(a, _)| *a != sender)
-            .filter_map(|(a, q)| q.txs.values().next_back().map(|t| candidate(a, t)))
+            .filter_map(|(a, q)| {
+                q.txs.values().next_back().map(|t| candidate(a, t, q.tail_is_pending()))
+            })
             .collect();
 
-        let new_rank = newcomer.rank(base_fee);
+        let new_key = (newcomer.pending, newcomer.tx.rank(base_fee));
         let mut plan = Vec::new();
         while count > config.max_txs || bytes > config.max_bytes {
             let Some(Reverse(cheapest)) = heap.pop() else {
                 return Err(PoolError::Full);
             };
-            if cheapest.rank >= new_rank {
+            if (cheapest.pending, cheapest.rank) >= new_key {
                 return Err(PoolError::Full);
             }
             count = count.saturating_sub(1);
             bytes = bytes.saturating_sub(cheapest.size);
-            if let Some((_, next)) = self
-                .senders
-                .get(&cheapest.sender)
-                .and_then(|q| q.txs.range(..cheapest.nonce).next_back())
+            if let Some(queue) = self.senders.get(&cheapest.sender)
+                && let Some((_, next)) = queue.txs.range(..cheapest.nonce).next_back()
             {
-                heap.push(candidate(&cheapest.sender, next));
+                // Below a pending transaction everything is pending.
+                let pending = cheapest.pending || queue.is_pending(next.nonce());
+                heap.push(candidate(&cheapest.sender, next, pending));
             }
             plan.push((cheapest.sender, cheapest.nonce));
         }
@@ -384,9 +406,19 @@ struct Head {
     nonce: u64,
 }
 
-/// An eviction candidate (popped cheapest first through `Reverse`).
+/// A transaction asking for room in a full pool.
+struct Newcomer<'a> {
+    tx: &'a PooledTx,
+    /// Executable right away (no nonce gap before it).
+    pending: bool,
+}
+
+/// An eviction candidate (popped queued first, then cheapest first,
+/// through `Reverse`).
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct Candidate {
+    /// `false` (queued) sorts before `true` (pending).
+    pending: bool,
     rank: FeeRank,
     newest_first: Reverse<u64>,
     sender: Address,
