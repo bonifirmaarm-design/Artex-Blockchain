@@ -897,10 +897,10 @@ fn uncached_decisions_are_served_from_the_block_store() {
     // Up to date: our own latest decision needs no answer.
     d.certificate.height = 20;
     assert!(served(&sm.handle(Input::Message { from, message: d.into() })).is_empty());
-    // Rate-limited per tick, across peers.
+    // Rate-limited per tick, per peer and across peers.
     let mut requests = 0;
     for h in 1..20 {
-        for p in [1, 2] {
+        for p in 10..30 {
             requests += sm
                 .handle(Input::Message { from: peer(p), message: at(h) })
                 .iter()
@@ -1093,4 +1093,295 @@ fn garbage_inputs_never_panic_or_count() {
         sm.handle(Input::BlockVerified { height: 99, block_hash: NIL, valid: true }).is_empty()
     );
     assert!(sm.handle(Input::ProposalFailed { height: H, round: 0 }).is_empty());
+}
+
+// ----------------------------------------------------------------------
+// Audit regressions
+// ----------------------------------------------------------------------
+
+/// A block of height 1 built by `builder` that carries about `bytes` of
+/// transaction data (still a structurally valid block).
+fn heavy_block(fx: &Fx, builder: usize, tag: u8, bytes: usize) -> Block {
+    let tx = artex_primitives::Transaction {
+        chain_id: CHAIN,
+        nonce: 0,
+        max_priority_fee_per_gas: 0,
+        max_fee_per_gas: 1,
+        gas_limit: 21_000,
+        to: artex_primitives::TxKind::Create,
+        value: artex_primitives::U256::ZERO,
+        input: Bytes::from(vec![tag; bytes]),
+    }
+    .sign(&fx.keys[builder], false)
+    .unwrap();
+    let mut header = fx.header(builder, tag);
+    header.tx_root = tx_root(std::slice::from_ref(&tx));
+    ProposedBlock { header, transactions: vec![tx] }.seal(&fx.keys[builder]).unwrap()
+}
+
+/// The fastest of five runs of `f`, which is robust against the scheduler.
+fn fastest(mut f: impl FnMut()) -> Duration {
+    (0..5)
+        .map(|_| {
+            let started = std::time::Instant::now();
+            f();
+            started.elapsed()
+        })
+        .min()
+        .unwrap()
+}
+
+fn evidence_bytes(e: &Evidence) -> usize {
+    use alloy_rlp::Encodable;
+    match e {
+        Evidence::ConflictingVotes { first, second } => first.length() + second.length(),
+        Evidence::ConflictingProposals { first, second } => first.length() + second.length(),
+    }
+}
+
+/// A Byzantine proposer equivocating with two full blocks must not make us
+/// keep both blocks as evidence: 1024 such pieces (plus the engine's copy)
+/// would hold tens of GiB. The signatures, which are what proves the
+/// offence, only cover the header hash.
+#[test]
+fn equivocation_evidence_does_not_retain_block_bodies() {
+    let fx = Fx::new(4);
+    let mut sm = fx.started(0);
+    let (b1, b2) = (heavy_block(&fx, 1, 1, 512 * 1024), heavy_block(&fx, 1, 2, 512 * 1024));
+    sm.handle(msg(fx.proposal(0, None, &b1)));
+    let out = sm.handle(msg(fx.proposal(0, None, &b2)));
+    let emitted = evidence_of(&out);
+    assert_eq!(emitted.len(), 1);
+    assert_eq!(sm.evidence().len(), 1);
+    let proposer = fx.keys[fx.proposer(H, 0)].public_key();
+    for e in emitted.iter().chain(sm.evidence()) {
+        assert!(evidence_bytes(e) < 32 * 1024, "evidence holds {} bytes", evidence_bytes(e));
+        let Evidence::ConflictingProposals { first, second } = e else { panic!("{e:?}") };
+        // Still a verifiable proof of equivocation.
+        first.verify(CHAIN, &proposer).unwrap();
+        second.verify(CHAIN, &proposer).unwrap();
+        assert_eq!((first.block.hash(), second.block.hash()), (b1.hash(), b2.hash()));
+        first.block.verify_signature(&fx.keys[1].public_key()).unwrap();
+    }
+    // The round itself still works with the full blocks.
+    assert_eq!(sm.rounds[&0].proposals.len(), 2);
+    assert_eq!(sm.blocks[&b2.hash()], b2);
+}
+
+/// Headers with more extra data than the protocol allows can never be
+/// valid; they are dropped before they cost a signature check, storage or
+/// an evidence slot (extra data is covered by the signatures, so it could
+/// not be stripped from evidence).
+#[test]
+fn oversized_extra_data_is_rejected_early() {
+    let fx = Fx::new(4);
+    let mut sm = fx.started(0);
+    let p = fx.proposer(H, 0);
+    let mut header = fx.header(p, 1);
+    header.extra_data = Bytes::from(vec![7u8; Header::MAX_EXTRA_DATA + 1]);
+    let fat = fx.seal(p, header);
+    let ok = fx.block(p, 2);
+    let out = sm.handle(msg(fx.proposal(0, None, &fat)));
+    assert!(verify_requests(&out).is_empty());
+    let out = sm.handle(msg(fx.proposal(0, None, &ok)));
+    assert_eq!(verify_requests(&out), [ok.hash()]);
+    assert!(evidence_of(&out).is_empty());
+    assert!(!sm.blocks.contains_key(&fat.hash()));
+}
+
+/// One peer asking for many different old heights must not use up the
+/// reply budget of everybody else (catch-up requests are unauthenticated,
+/// and each reply can be a full block).
+#[test]
+fn one_peer_cannot_exhaust_the_reply_budget() {
+    let fx = Fx::new(4);
+    let mut head = fx.genesis.clone();
+    head.number = 60;
+    let mut sm = StateMachine::new(CHAIN, timeouts(), fx.keys[0].clone(), head, fx.set.clone());
+    sm.handle(Input::Start);
+    let at = |height: u64| -> ConsensusMessage { fx.vote_at(3, PREVOTE, height, 0, NIL).into() };
+    let served_to = |out: &[Output], who: PeerId| {
+        out.iter()
+            .filter(|o| matches!(o, Output::ServeDecision { peer, .. } if *peer == who))
+            .count()
+    };
+    let attacker = peer(0x66);
+    let mut flood = 0;
+    for h in 1..60 {
+        flood += served_to(&sm.handle(Input::Message { from: attacker, message: at(h) }), attacker);
+    }
+    assert!(flood < MAX_DECISION_REPLIES_PER_TICK, "one peer got {flood} replies");
+    let honest = peer(0x01);
+    let out = sm.handle(Input::Message { from: honest, message: at(42) });
+    assert_eq!(served_to(&out, honest), 1, "a lagging peer is still helped");
+}
+
+/// If the application reports a commit but its head did not move, the
+/// state machine must not re-enter the height with a clean slate: it would
+/// sign a second, different vote for a round it already voted in.
+#[test]
+fn commit_that_did_not_reach_the_application_never_reenters_the_height() {
+    let fx = Fx::new(4);
+    let (mut sm, b) = locked(&fx);
+    sm.handle(msg(fx.vote(1, PRECOMMIT, 0, b.hash())));
+    sm.handle(msg(fx.vote(2, PRECOMMIT, 0, b.hash())));
+    assert_eq!(sm.step(), Step::Commit);
+    // The application lost the block: its head is still genesis.
+    let out = sm.handle(Input::Committed {
+        height: H,
+        head: Box::new(fx.genesis.clone()),
+        validators: fx.set.clone(),
+    });
+    assert!(votes(&out).is_empty());
+    let out = sm.handle(timeout(TimeoutKind::Propose, 0));
+    assert!(
+        votes(&out)
+            .iter()
+            .all(|(kind, round, hash)| (*kind, *round) != (PREVOTE, 0) || *hash == b.hash()),
+        "signed a conflicting prevote: {:?}",
+        votes(&out)
+    );
+    assert_eq!(sm.height(), H, "still waiting for the application");
+    assert_eq!(sm.step(), Step::Commit);
+}
+
+/// Decisions are not deduplicated and anyone may send them. A forged one
+/// that replays real precommits (say, from a round that did not commit)
+/// must cost at most one signature check, not one per replayed signature.
+#[test]
+fn forged_decision_replaying_real_precommits_is_cheap_to_refute() {
+    let fx = Fx::new(31); // quorum 21
+    let mut sm = fx.started(0);
+    let b = fx.block(1, 1);
+    // 20 validators really precommitted b in round 0 (one short of a quorum).
+    let signers: Vec<usize> = (1..=20).collect();
+    for &i in &signers {
+        sm.handle(msg(fx.vote(i, PRECOMMIT, 0, b.hash())));
+    }
+    // The real signatures plus a garbage one claim a quorum...
+    let mut cert = fx.certificate(&b, 0, &signers);
+    let garbage = cert.signatures[0].signature.clone();
+    cert.signatures.push(CommitSignature { validator_index: 21, signature: garbage });
+    let forged = Decision { block: b.clone(), certificate: cert.clone() };
+    // ...and the real signatures alone fall short of one.
+    let short = Decision { block: b.clone(), certificate: fx.certificate(&b, 0, &signers) };
+    let reference = fastest(|| assert!(cert.verify(CHAIN, &fx.set).is_err()));
+    let ours = fastest(|| {
+        assert!(commit_of(&sm.handle(msg(forged.clone().into()))).is_none());
+        assert!(commit_of(&sm.handle(msg(short.clone().into()))).is_none());
+    });
+    assert!(ours * 5 < reference, "refuting both took {ours:?}, verifying once {reference:?}");
+    assert_eq!(sm.step(), Step::Propose);
+    // A genuine certificate is still accepted.
+    let real = fx.certificate(&b, 0, &(1..=21).collect::<Vec<_>>());
+    let out = sm.handle(msg(Decision { block: b.clone(), certificate: real }.into()));
+    assert_eq!(commit_of(&out).unwrap().0, b);
+}
+
+/// The cheap certificate check accepts exactly what
+/// `CommitCertificate::verify` accepts, including when some signatures are
+/// already known as votes (and must then match them byte for byte).
+#[test]
+fn certificate_check_matches_commit_certificate_verify() {
+    let fx = Fx::new(4);
+    let b = fx.block(1, 1);
+    let other = fx.block(2, 2);
+    let good = fx.certificate(&b, 0, &[0, 1, 2]);
+    let mut variants = vec![("good", good.clone(), true)];
+    variants.push(("all four", fx.certificate(&b, 0, &[0, 1, 2, 3]), true));
+    variants.push(("no quorum", fx.certificate(&b, 0, &[1, 2]), false));
+    let mut c = fx.certificate(&b, 0, &[0, 1]);
+    c.signatures.push(c.signatures[1].clone());
+    variants.push(("duplicate signer", c, false));
+    let mut c = good.clone();
+    let first = good.signatures[0].signature.clone();
+    c.signatures.push(CommitSignature { validator_index: 9, signature: first });
+    variants.push(("unknown signer", c, false));
+    let mut c = good.clone();
+    c.signatures[1].signature = good.signatures[2].signature.clone();
+    variants.push(("swapped signature", c, false));
+    let mut c = good.clone();
+    c.signatures[1].signature = fx.vote_at(1, PRECOMMIT, H, 0, other.hash()).signature;
+    variants.push(("signature for another block", c, false));
+    let mut c = good.clone();
+    c.round = 1;
+    variants.push(("another round", c, false));
+    let mut c = good.clone();
+    c.block_hash = other.hash();
+    variants.push(("another block", c, false));
+    let mut c = good.clone();
+    c.block_hash = NIL;
+    variants.push(("nil", c, false));
+    let mut c = good.clone();
+    for s in &mut c.signatures {
+        s.signature = fx.vote_at(s.validator_index as usize, PREVOTE, H, 0, b.hash()).signature;
+    }
+    variants.push(("prevotes", c, false));
+    for (name, cert, expected) in variants {
+        assert_eq!(cert.verify(CHAIN, &fx.set).is_ok(), expected, "{name}: reference");
+        // With and without the votes behind it already known.
+        for known in [false, true] {
+            let mut sm = fx.started(3);
+            if known {
+                for i in [1, 2] {
+                    sm.handle(msg(fx.vote(i, PRECOMMIT, 0, b.hash())));
+                    sm.handle(msg(fx.vote(i, PREVOTE, 0, b.hash())));
+                }
+            }
+            let mut out = Vec::new();
+            assert_eq!(sm.verify_certificate(&cert, &mut out), expected, "{name}, known {known}");
+        }
+    }
+}
+
+/// A proposal with a forged signature is refuted before its transactions
+/// are hashed: anyone can send one, and hashing costs the whole block.
+#[test]
+fn forged_proposal_is_refuted_before_hashing_the_block() {
+    let fx = Fx::new(4);
+    let mut sm = fx.started(0);
+    let b = heavy_block(&fx, 1, 1, 4 << 20);
+    let mut forged = match fx.proposal(0, None, &b) {
+        ConsensusMessage::Proposal(p) => *p,
+        other => panic!("{other:?}"),
+    };
+    forged.signature = fx.keys[2].sign(artex_crypto::Domain::BlockProposal, b"x").unwrap();
+    let hashing = fastest(|| assert!(b.tx_root_matches()));
+    let mut copies: Vec<Input> = (0..5).map(|_| msg(forged.clone().into())).collect();
+    let ours = fastest(|| assert!(sm.handle(copies.pop().unwrap()).is_empty()));
+    assert!(ours * 4 < hashing, "refuting took {ours:?}, hashing the block {hashing:?}");
+}
+
+/// An equivocator that signs many prevotes in a round fills our slots for
+/// its conflicting votes with junk. If the round's polka needed its vote,
+/// the honest node locked on that polka must still be able to prove it to
+/// us; otherwise no proof-of-lock is ever accepted and the height halts.
+#[test]
+fn equivocator_cannot_hide_its_proof_of_lock_vote() {
+    let fx = Fx::new(4);
+    assert_eq!((fx.proposer(H, 0), fx.proposer(H, 1)), (1, 2));
+    let mut sm = fx.started(0);
+    let x = fx.block(1, 1);
+    // Round 0: no proposal reaches us; we prevote nil. Byzantine 1 sends
+    // us three junk prevotes, while 2, 3 and (to them) 1 prevote X.
+    sm.handle(timeout(TimeoutKind::Propose, 0));
+    for tag in [0xa, 0xb, 0xc] {
+        sm.handle(msg(fx.vote(1, PREVOTE, 0, B256::repeat_byte(tag))));
+    }
+    sm.handle(msg(fx.vote(2, PREVOTE, 0, x.hash())));
+    sm.handle(msg(fx.vote(3, PREVOTE, 0, x.hash())));
+    sm.handle(timeout(TimeoutKind::Prevote, 0));
+    sm.handle(msg(fx.vote(2, PRECOMMIT, 0, x.hash())));
+    sm.handle(msg(fx.vote(3, PRECOMMIT, 0, NIL)));
+    sm.handle(timeout(TimeoutKind::Precommit, 0));
+    assert_eq!(sm.round(), 1);
+    // Round 1: node 2, locked on X, re-proposes it with its proof-of-lock.
+    sm.handle(msg(fx.proposal(1, Some(0), &x)));
+    assert!(votes(&sm.handle(verified(&x, true))).is_empty(), "the proof is incomplete");
+    // Node 2 relays the proof, including 1's prevote for X.
+    let out = sm.handle(msg(fx.vote(1, PREVOTE, 0, x.hash())));
+    assert_eq!(votes(&out), [(PREVOTE, 1, x.hash())]);
+    // Junk beyond the cap is still dropped.
+    assert!(sm.handle(msg(fx.vote(1, PREVOTE, 0, B256::repeat_byte(0xd)))).is_empty());
+    assert!(sm.rounds[&0].prevotes.signed(1, &B256::repeat_byte(0xd)).is_none());
 }

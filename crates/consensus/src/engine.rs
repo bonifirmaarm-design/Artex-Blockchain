@@ -8,7 +8,7 @@
 //! counting votes and firing timeouts meanwhile.
 
 use crate::machine::{Evidence, Input, Output, StateMachine, Step, Timeout, Timeouts};
-use crate::message::{ConsensusMessage, Decision, MessageError};
+use crate::message::{ConsensusMessage, Decision, MAX_MESSAGE_BYTES, MessageError};
 use crate::wal::Wal;
 use artex_crypto::Keypair;
 use artex_interfaces::{
@@ -18,6 +18,7 @@ use artex_primitives::{B256, Bytes, Header, ValidatorSet};
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, VecDeque};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::{mpsc, watch};
@@ -28,6 +29,14 @@ use tokio::time::Instant;
 pub const DEFAULT_INBOUND_CAPACITY: usize = 4096;
 /// At most this many pieces of evidence are kept for [`ConsensusHandle::evidence`].
 const EVIDENCE_LOG: usize = 1024;
+/// Bytes of queued payloads allowed per slot of the inbound queue (256 MiB
+/// for the default capacity): votes never come close, but the queue cannot
+/// hold thousands of block-sized messages.
+const INBOUND_BYTES_PER_SLOT: usize = 64 * 1024;
+/// A proposed block dated more than this far ahead of our clock gets a nil
+/// prevote. Every later block must be later still, so accepting one would
+/// skew the chain's time for good (with `u64::MAX`, halt it).
+const MAX_BLOCK_TIME_DRIFT_MS: u64 = 15_000;
 
 /// Configuration of a consensus engine.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,7 +49,9 @@ pub struct ConsensusConfig {
     /// be shared between validators.
     pub wal_dir: PathBuf,
     /// Capacity of the inbound message queue; messages beyond it are dropped
-    /// (they are re-sent by their authors).
+    /// (they are re-sent by their authors). The queue's size in bytes is
+    /// bounded in proportion (64 KiB per slot, at least two messages of the
+    /// largest size).
     pub inbound_capacity: usize,
 }
 
@@ -138,11 +149,19 @@ impl ConsensusEngine {
         };
         let (status_tx, status_rx) = watch::channel(initial);
         let evidence = Arc::new(Mutex::new(VecDeque::new()));
+        let capacity = config.inbound_capacity.max(1);
+        let budget = Arc::new(ByteBudget {
+            used: AtomicUsize::new(0),
+            limit: capacity
+                .saturating_mul(INBOUND_BYTES_PER_SLOT)
+                .max(MAX_MESSAGE_BYTES.saturating_mul(2)),
+        });
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             status_tx.send_modify(|s| s.halted = Some("no Tokio runtime".to_string()));
             return ConsensusHandle {
                 inner: Arc::new(Inner {
                     inbound: None,
+                    budget,
                     events: None,
                     status: status_rx,
                     evidence,
@@ -150,13 +169,13 @@ impl ConsensusEngine {
                 }),
             };
         };
-        let (inbound_tx, inbound_rx) = mpsc::channel(config.inbound_capacity.max(1));
+        let (inbound_tx, inbound_rx) = mpsc::channel(capacity);
         let (events_tx, events_rx) = mpsc::unbounded_channel();
         let task = runtime.spawn(run(
             config,
             key,
             Services { app, network, blocks },
-            inbound_rx,
+            Inbound { rx: inbound_rx, budget: budget.clone() },
             events_rx,
             events_tx.clone(),
             status_tx,
@@ -165,6 +184,7 @@ impl ConsensusEngine {
         ConsensusHandle {
             inner: Arc::new(Inner {
                 inbound: Some(inbound_tx),
+                budget,
                 events: Some(events_tx),
                 status: status_rx,
                 evidence,
@@ -180,9 +200,13 @@ pub struct ConsensusHandle {
     inner: Arc<Inner>,
 }
 
+/// A queued inbound message and the size of its payload.
+type Queued = (PeerId, ConsensusMessage, usize);
+
 #[derive(Debug)]
 struct Inner {
-    inbound: Option<mpsc::Sender<(PeerId, ConsensusMessage)>>,
+    inbound: Option<mpsc::Sender<Queued>>,
+    budget: Arc<ByteBudget>,
     events: Option<mpsc::UnboundedSender<Event>>,
     status: watch::Receiver<ConsensusStatus>,
     evidence: Arc<Mutex<VecDeque<Evidence>>>,
@@ -198,9 +222,16 @@ impl ConsensusHandle {
     pub fn on_message(&self, peer: PeerId, payload: &[u8]) -> Result<(), InboundError> {
         let message = ConsensusMessage::decode(payload)?;
         let tx = self.inner.inbound.as_ref().ok_or(InboundError::Stopped)?;
-        tx.try_send((peer, message)).map_err(|e| match e {
-            mpsc::error::TrySendError::Full(_) => InboundError::QueueFull,
-            mpsc::error::TrySendError::Closed(_) => InboundError::Stopped,
+        let size = payload.len();
+        if !self.inner.budget.take(size) {
+            return Err(InboundError::QueueFull);
+        }
+        tx.try_send((peer, message, size)).map_err(|e| {
+            self.inner.budget.give_back(size);
+            match e {
+                mpsc::error::TrySendError::Full(_) => InboundError::QueueFull,
+                mpsc::error::TrySendError::Closed(_) => InboundError::Stopped,
+            }
         })
     }
 
@@ -236,6 +267,36 @@ impl ConsensusHandle {
     }
 }
 
+/// Bytes of payloads waiting in the inbound queue, and the most allowed.
+#[derive(Debug)]
+struct ByteBudget {
+    used: AtomicUsize,
+    limit: usize,
+}
+
+impl ByteBudget {
+    /// Reserve `n` bytes; false if that would exceed the limit.
+    fn take(&self, n: usize) -> bool {
+        self.used
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+                used.checked_add(n).filter(|total| *total <= self.limit)
+            })
+            .is_ok()
+    }
+
+    fn give_back(&self, n: usize) {
+        let _ = self
+            .used
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| Some(used.saturating_sub(n)));
+    }
+}
+
+/// The receiving end of the inbound queue.
+struct Inbound {
+    rx: mpsc::Receiver<Queued>,
+    budget: Arc<ByteBudget>,
+}
+
 /// Events from helper tasks and the handle.
 #[derive(Debug)]
 enum Event {
@@ -250,7 +311,7 @@ async fn run(
     config: ConsensusConfig,
     key: Keypair,
     services: Services,
-    mut inbound: mpsc::Receiver<(PeerId, ConsensusMessage)>,
+    Inbound { rx: mut inbound, budget }: Inbound,
     mut events: mpsc::UnboundedReceiver<Event>,
     events_tx: mpsc::UnboundedSender<Event>,
     status: watch::Sender<ConsensusStatus>,
@@ -266,21 +327,32 @@ async fn run(
     };
     let mut inbound_open = true;
     loop {
-        let deadline = driver.timers.peek().map(|Reverse((at, _, _))| *at);
-        let event = tokio::select! {
-            biased;
-            ev = events.recv() => ev.unwrap_or(Event::Shutdown),
-            msg = inbound.recv(), if inbound_open => match msg {
-                Some((from, message)) => Event::Input(Input::Message { from, message }),
-                None => {
-                    inbound_open = false;
-                    continue;
-                }
-            },
-            () = sleep_until(deadline) => match driver.pop_due_timer() {
-                Some(t) => Event::Input(Input::Timeout(t)),
-                None => continue,
-            },
+        // Due timers go first: a peer that keeps the inbound queue full must
+        // not delay the timeouts that move rounds and start heights.
+        let event = if let Some(t) = driver.pop_due_timer() {
+            // Stay cooperative even if timers keep coming due.
+            tokio::task::coop::consume_budget().await;
+            Event::Input(Input::Timeout(t))
+        } else {
+            let deadline = driver.timers.peek().map(|Reverse((at, _, _))| *at);
+            tokio::select! {
+                biased;
+                ev = events.recv() => ev.unwrap_or(Event::Shutdown),
+                msg = inbound.recv(), if inbound_open => match msg {
+                    Some((from, message, size)) => {
+                        budget.give_back(size);
+                        Event::Input(Input::Message { from, message })
+                    }
+                    None => {
+                        inbound_open = false;
+                        continue;
+                    }
+                },
+                () = sleep_until(deadline) => match driver.pop_due_timer() {
+                    Some(t) => Event::Input(Input::Timeout(t)),
+                    None => continue,
+                },
+            }
         };
         let result = match event {
             Event::Shutdown => break,
@@ -428,8 +500,20 @@ impl Driver {
                 });
             }
             Output::VerifyBlock { height, block } => {
-                let app = self.app.clone();
                 let block_hash = block.hash();
+                let latest = unix_millis().saturating_add(MAX_BLOCK_TIME_DRIFT_MS);
+                if block.header.timestamp_ms > latest {
+                    tracing::info!(
+                        height,
+                        %block_hash,
+                        timestamp_ms = block.header.timestamp_ms,
+                        "proposed block is dated too far in the future"
+                    );
+                    let rejected = Input::BlockVerified { height, block_hash, valid: false };
+                    let _ = self.events.send(Event::Input(rejected));
+                    return Ok(());
+                }
+                let app = self.app.clone();
                 let rejected =
                     Event::Input(Input::BlockVerified { height, block_hash, valid: false });
                 self.blocking(rejected, move || match app.verify(&block) {
@@ -502,6 +586,13 @@ impl Driver {
         result: Result<Box<(Header, ValidatorSet)>, String>,
     ) -> Result<(), String> {
         let (head, validators) = *result?;
+        if head.number < height {
+            // Clearing the WAL would let us sign at this height again.
+            return Err(format!(
+                "application did not commit block {height}: its head is at {}",
+                head.number
+            ));
+        }
         // The height is durable in the application: we never sign at it again.
         self.wal.clear().map_err(|e| format!("cannot clear WAL: {e}"))?;
         self.last_committed = Some((height, hash));
