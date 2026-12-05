@@ -1,7 +1,7 @@
 //! Log filters (`eth_getLogs`, `logs` subscriptions).
 
 use crate::encoding::{BlockId, parse_fixed};
-use alloy_primitives::{Address, B256, Bloom, BloomInput, Log};
+use alloy_primitives::{Address, B256, Bloom, BloomInput, Log, keccak256};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
@@ -9,6 +9,10 @@ use std::collections::BTreeSet;
 
 /// Ethereum logs have at most four topics.
 const MAX_TOPICS: usize = 4;
+/// Most addresses one filter may list (as geth).
+pub(crate) const MAX_ADDRESSES: usize = 1000;
+/// Most alternatives one topic position may list (as geth).
+pub(crate) const MAX_TOPIC_ALTERNATIVES: usize = 1000;
 
 /// A parsed log filter.
 ///
@@ -23,6 +27,11 @@ pub(crate) struct LogFilter {
     /// Empty: any address.
     pub addresses: BTreeSet<Address>,
     pub topics: Vec<Option<BTreeSet<B256>>>,
+    /// Keccak-256 of each address, for the bloom check (hashed once here
+    /// rather than once per scanned block).
+    address_hashes: Vec<B256>,
+    /// Keccak-256 of each topic alternative, position by position.
+    topic_hashes: Vec<Option<Vec<B256>>>,
 }
 
 impl LogFilter {
@@ -42,16 +51,16 @@ impl LogFilter {
     }
 
     /// Whether a block with this bloom can contain a matching log. False
-    /// positives are possible, false negatives are not.
+    /// positives are possible, false negatives are not. A block with an
+    /// empty bloom has no logs at all, so it never matches.
     pub(crate) fn bloom_may_match(&self, bloom: &Bloom) -> bool {
-        let has = |bytes: &[u8]| bloom.contains_input(BloomInput::Raw(bytes));
-        let address_ok =
-            self.addresses.is_empty() || self.addresses.iter().any(|a| has(a.as_slice()));
+        if bloom.is_zero() {
+            return false;
+        }
+        let has = |hash: &B256| bloom.contains_input(BloomInput::Hash(*hash));
+        let address_ok = self.address_hashes.is_empty() || self.address_hashes.iter().any(has);
         address_ok
-            && self
-                .topics
-                .iter()
-                .all(|t| t.as_ref().is_none_or(|set| set.iter().any(|h| has(h.as_slice()))))
+            && self.topic_hashes.iter().all(|t| t.as_ref().is_none_or(|set| set.iter().any(has)))
     }
 
     fn from_value(v: Value) -> Result<Self, String> {
@@ -80,20 +89,24 @@ impl LogFilter {
             }
         }
 
-        let addresses = match map.remove("address") {
+        let addresses: BTreeSet<Address> = match map.remove("address") {
             None | Some(Value::Null) => BTreeSet::new(),
             Some(Value::String(s)) => BTreeSet::from([parse_address(&s)?]),
-            Some(Value::Array(list)) => list
-                .iter()
-                .map(|a| match a {
-                    Value::String(s) => parse_address(s),
-                    _ => Err("address must be a string".into()),
-                })
-                .collect::<Result<_, _>>()?,
+            Some(Value::Array(list)) => {
+                if list.len() > MAX_ADDRESSES {
+                    return Err(format!("at most {MAX_ADDRESSES} addresses are allowed"));
+                }
+                list.iter()
+                    .map(|a| match a {
+                        Value::String(s) => parse_address(s),
+                        _ => Err("address must be a string".into()),
+                    })
+                    .collect::<Result<_, _>>()?
+            }
             Some(_) => return Err("address must be a string or an array".into()),
         };
 
-        let topics = match map.remove("topics") {
+        let topics: Vec<Option<BTreeSet<B256>>> = match map.remove("topics") {
             None | Some(Value::Null) => Vec::new(),
             Some(Value::Array(list)) => {
                 if list.len() > MAX_TOPICS {
@@ -103,7 +116,20 @@ impl LogFilter {
             }
             Some(_) => return Err("topics must be an array".into()),
         };
-        Ok(Self { block_hash, from_block, to_block, addresses, topics })
+        let address_hashes = addresses.iter().map(keccak256).collect();
+        let topic_hashes = topics
+            .iter()
+            .map(|t| t.as_ref().map(|set| set.iter().map(keccak256).collect()))
+            .collect();
+        Ok(Self {
+            block_hash,
+            from_block,
+            to_block,
+            addresses,
+            topics,
+            address_hashes,
+            topic_hashes,
+        })
     }
 }
 
@@ -122,6 +148,11 @@ fn parse_topic_position(v: &Value) -> Result<Option<BTreeSet<B256>>, String> {
         Value::Null => Ok(None),
         Value::String(s) => Ok(Some(BTreeSet::from([parse_topic(s)?]))),
         Value::Array(list) => {
+            if list.len() > MAX_TOPIC_ALTERNATIVES {
+                return Err(format!(
+                    "at most {MAX_TOPIC_ALTERNATIVES} alternatives per topic position are allowed"
+                ));
+            }
             let mut set = BTreeSet::new();
             let mut wildcard = list.is_empty();
             for t in list {
@@ -202,7 +233,24 @@ mod tests {
         assert!(!f(format!(r#"{{"topics":[{}]}}"#, hx(99, 32))));
         let one = filter(&format!(r#"{{"address":{}}}"#, hx(1, 20)));
         assert!(!one.bloom_may_match(&Bloom::ZERO));
-        assert!(filter("{}").bloom_may_match(&Bloom::ZERO), "no constraints: scan everything");
+        assert!(!filter("{}").bloom_may_match(&Bloom::ZERO), "an empty bloom means no logs");
+        let topic_or = filter(&format!(r#"{{"topics":[[{},{}]]}}"#, hx(99, 32), hx(30, 32)));
+        assert!(topic_or.bloom_may_match(&bloom));
+    }
+
+    #[test]
+    fn list_lengths_are_bounded() {
+        let list = |n: usize, len: usize| {
+            format!("[{}]", (0..n).map(|i| hx((i % 251) as u8, len)).collect::<Vec<_>>().join(","))
+        };
+        let addresses =
+            |n| serde_json::from_str::<LogFilter>(&format!(r#"{{"address":{}}}"#, list(n, 20)));
+        assert!(addresses(MAX_ADDRESSES).is_ok());
+        assert!(addresses(MAX_ADDRESSES + 1).is_err());
+        let topics =
+            |n| serde_json::from_str::<LogFilter>(&format!(r#"{{"topics":[{}]}}"#, list(n, 32)));
+        assert!(topics(MAX_TOPIC_ALTERNATIVES).is_ok());
+        assert!(topics(MAX_TOPIC_ALTERNATIVES + 1).is_err());
     }
 
     #[test]
