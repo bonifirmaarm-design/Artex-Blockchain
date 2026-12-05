@@ -8,8 +8,21 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+artex-crypto.workspace = true
 artex-primitives.workspace = true
 artex-interfaces.workspace = true
+# Pure-Rust precompile backends only (k256, arkworks): no C libraries.
+# `optional_*` add switches that only `Executor::call` turns on.
+revm = { version = "43.0.3", default-features = false, features = [
+    "std",
+    "optional_eip3607",
+    "optional_no_base_fee",
+] }
+
+[dev-dependencies]
+artex-storage = { path = "../storage" }
+hex.workspace = true
+proptest = "1.11"
 
 [lints]
 workspace = true
