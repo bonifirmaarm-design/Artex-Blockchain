@@ -309,4 +309,8 @@ impl TxPool for Pool {
     fn len(&self) -> usize {
         self.read().by_hash.len()
     }
+
+    fn pending_nonce(&self, sender: &Address) -> Option<u64> {
+        self.read().pending_nonce(sender)
+    }
 }

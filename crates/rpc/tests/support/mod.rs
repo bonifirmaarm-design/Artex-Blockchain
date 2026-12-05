@@ -298,6 +298,11 @@ impl BlockStore for Counting {
         self.receipt_reads.fetch_add(1, Ordering::SeqCst);
         self.inner.receipt(hash)
     }
+    /// Counted as one receipt read: it is one storage read.
+    fn block_receipts(&self, number: BlockNumber) -> Result<Option<Vec<Receipt>>, StorageError> {
+        self.receipt_reads.fetch_add(1, Ordering::SeqCst);
+        self.inner.block_receipts(number)
+    }
 }
 
 impl StateStore for Counting {
@@ -351,6 +356,10 @@ impl TxPool for MockPool {
     }
     fn len(&self) -> usize {
         self.txs.lock().unwrap().len()
+    }
+    fn pending_nonce(&self, sender: &Address) -> Option<u64> {
+        let txs = self.txs.lock().unwrap();
+        txs.values().filter(|t| t.from == *sender).map(|t| t.tx.nonce + 1).max()
     }
 }
 

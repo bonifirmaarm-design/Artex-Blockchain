@@ -376,6 +376,15 @@ impl BlockStore for Store {
             .map(Some)
             .ok_or_else(|| StorageError::Corrupted("receipt index out of range".into()))
     }
+
+    fn block_receipts(&self, number: BlockNumber) -> Result<Option<Vec<Receipt>>, StorageError> {
+        let txn = self.read()?;
+        let t = txn.open_table(RECEIPTS).map_err(db)?;
+        match t.get(number).map_err(db)? {
+            Some(v) => decode("receipts", v.value()).map(Some),
+            None => Ok(None),
+        }
+    }
 }
 
 impl StateStore for Store {

@@ -369,6 +369,10 @@ async fn send_raw_transaction_validates_and_inserts() {
     assert_eq!(pending["gasPrice"], pending["maxFeePerGas"]);
     assert_eq!(pending["input"], "0x6869");
     assert_eq!(h.ok("eth_getRawTransactionByHash", json!([tx_hash])).await, raw);
+    // "pending" counts the pooled transaction; "latest" does not.
+    let alice_addr = addr(&alice().address());
+    assert_eq!(h.ok("eth_getTransactionCount", json!([alice_addr, "pending"])).await, "0x5");
+    assert_eq!(h.ok("eth_getTransactionCount", json!([alice_addr, "latest"])).await, "0x4");
 
     let (code, msg, _) = h.err("eth_sendRawTransaction", json!([raw])).await;
     assert_eq!((code, msg.as_str()), (SERVER_ERROR, "already known"));
@@ -591,7 +595,7 @@ async fn get_logs_filter_semantics() {
     h.storage.reset();
     logs(json!({"fromBlock": "earliest", "address": addr(&c1())})).await;
     assert_eq!(h.storage.blocks(), 2, "only blocks 1 and 2 match the bloom");
-    assert_eq!(h.storage.receipts(), 4);
+    assert_eq!(h.storage.receipts(), 2, "one receipts read per matching block");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

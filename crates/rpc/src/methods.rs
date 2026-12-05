@@ -193,19 +193,18 @@ impl RpcContext {
         }
     }
 
-    /// Receipts of the given transactions of `block`, in order.
-    ///
-    /// The storage interface only returns receipts one by one, by
-    /// transaction hash.
-    fn receipts(&self, hashes: &[B256]) -> RpcResult<Vec<Receipt>> {
-        hashes
-            .iter()
-            .map(|h| {
-                self.storage.receipt(h).map_err(storage)?.ok_or_else(|| {
-                    internal(format!("missing receipt of committed transaction {h}"))
-                })
-            })
-            .collect()
+    /// The receipts of `block`, in transaction order (one storage read).
+    fn receipts(&self, block: &Block) -> RpcResult<Vec<Receipt>> {
+        let number = block.header.number;
+        let receipts = self
+            .storage
+            .block_receipts(number)
+            .map_err(storage)?
+            .ok_or_else(|| internal(format!("missing receipts of block {number}")))?;
+        if receipts.len() != block.transactions.len() {
+            return Err(internal(format!("receipt count mismatch in block {number}")));
+        }
+        Ok(receipts)
     }
 
     /// Receipt objects of `block` for the transactions `want` selects.
@@ -216,7 +215,7 @@ impl RpcContext {
         want: impl Fn(usize) -> bool,
     ) -> RpcResult<Vec<RpcReceipt>> {
         let hashes: Vec<B256> = block.transactions.iter().take(count).map(|t| t.hash()).collect();
-        let receipts = self.receipts(&hashes)?;
+        let receipts = self.receipts(block)?;
         let block_hash = block.hash();
         let mut prev_gas = 0u64;
         let mut log_index = 0u64;
@@ -241,7 +240,7 @@ impl RpcContext {
         mut each: impl FnMut(&Log, &Inclusion, &B256, u64) -> RpcResult<()>,
     ) -> RpcResult<()> {
         let hashes = tx_hashes(block);
-        let receipts = self.receipts(&hashes)?;
+        let receipts = self.receipts(block)?;
         let block_hash = block.hash();
         let mut log_index = 0u64;
         for (i, (tx_hash, receipt)) in hashes.iter().zip(&receipts).enumerate() {
@@ -379,7 +378,7 @@ impl RpcContext {
         if block.transactions.is_empty() {
             return Ok(zeros());
         }
-        let receipts = self.receipts(&tx_hashes(&block))?;
+        let receipts = self.receipts(&block)?;
         let base = header.base_fee_per_gas;
         let mut prev = 0u64;
         let mut tips: Vec<(u128, u64)> = block
@@ -475,7 +474,12 @@ pub(crate) fn get_balance(ctx: &RpcContext, p: Params<'_>) -> RpcResult<String> 
 pub(crate) fn get_transaction_count(ctx: &RpcContext, p: Params<'_>) -> RpcResult<String> {
     let (a, block) = address_and_block(&p)?;
     let (state, _) = ctx.state_at(block)?;
-    Ok(qty(state.account(&a).map_err(storage)?.map_or(0, |acc| acc.nonce)))
+    let nonce = state.account(&a).map_err(storage)?.map_or(0, |acc| acc.nonce);
+    if block == BlockId::Pending {
+        // Count executable pooled transactions so wallets don't reuse nonces.
+        return Ok(qty(ctx.pool.pending_nonce(&a).map_or(nonce, |n| n.max(nonce))));
+    }
+    Ok(qty(nonce))
 }
 
 pub(crate) fn get_code(ctx: &RpcContext, p: Params<'_>) -> RpcResult<String> {

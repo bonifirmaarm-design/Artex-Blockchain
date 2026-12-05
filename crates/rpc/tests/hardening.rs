@@ -203,7 +203,8 @@ async fn get_logs_skips_blocks_without_logs() {
     h.storage.reset();
     let logs = h.ok("eth_getLogs", json!([{"fromBlock": "earliest"}])).await;
     assert_eq!(logs.as_array().unwrap().len(), 4);
-    assert_eq!((h.storage.blocks(), h.storage.receipts()), (2, 4), "only blocks 1 and 2 have logs");
+    // One block read and one receipts read per block with logs.
+    assert_eq!((h.storage.blocks(), h.storage.receipts()), (2, 2), "only blocks 1 and 2 have logs");
 }
 
 /// `eth_getLogs` stops collecting once the result is larger than a response
