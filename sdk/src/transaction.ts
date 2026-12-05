@@ -133,14 +133,30 @@ export function encodeTransaction(tx: Transaction): Uint8Array {
   return encodeRlp(txItems(tx));
 }
 
-/** The signed message: `0x50 || rlp(tx)`. */
-export function signingPayload(tx: Transaction): Uint8Array {
-  return concatBytes(Uint8Array.of(PQ_TX_TYPE), encodeTransaction(tx));
+/**
+ * The signed message: `0x50 || rlp([tx, from, public_key | ""])`, the envelope minus
+ * the signature. Binding the key attachment means nobody can attach or strip the public
+ * key of a signed transaction (which would change its hash and its gas cost).
+ */
+export function signingPayload(
+  tx: Transaction,
+  from: Address,
+  publicKey: Uint8Array | null,
+): Uint8Array {
+  if (publicKey !== null && publicKey.length !== PUBLIC_KEY_LENGTH) {
+    throw new Error('invalid public key length');
+  }
+  const body = encodeRlpList([
+    encodeTransaction(tx),
+    encodeRlp(hexToBytes(normalizeAddress(from))),
+    encodeRlp(publicKey ?? new Uint8Array(0)),
+  ]);
+  return concatBytes(Uint8Array.of(PQ_TX_TYPE), body);
 }
 
-/** Keccak-256 of the signing payload. */
-export function signingHash(tx: Transaction): Hex {
-  return bytesToHex(keccak256(signingPayload(tx)));
+/** Keccak-256 of the {@link signingPayload}. */
+export function signingHash(tx: Transaction, from: Address, publicKey: Uint8Array | null): Hex {
+  return bytesToHex(keccak256(signingPayload(tx, from, publicKey)));
 }
 
 /** Options of {@link signTransaction}. */
@@ -161,13 +177,9 @@ export function signTransaction(
   if (typeof options?.attachPublicKey !== 'boolean') {
     throw new TypeError('signTransaction: options.attachPublicKey (boolean) is required');
   }
-  const signature = key.sign('TX', signingPayload(tx));
-  return Object.freeze({
-    tx,
-    from: key.address,
-    publicKey: options.attachPublicKey ? key.publicKey.slice() : null,
-    signature,
-  });
+  const publicKey = options.attachPublicKey ? key.publicKey.slice() : null;
+  const signature = key.sign('TX', signingPayload(tx, key.address, publicKey));
+  return Object.freeze({ tx, from: key.address, publicKey, signature });
 }
 
 /** Canonical encoding: `0x50 || rlp([tx, from, public_key | "", signature])`. */
@@ -263,7 +275,7 @@ export function verifyTransaction(stx: SignedTransaction, publicKey?: BytesLike)
     const pk = toBytes(pkSource);
     if (pk.length !== PUBLIC_KEY_LENGTH) return false;
     if (!equalBytes(hexToBytes(addressOf(pk)), hexToBytes(normalizeAddress(stx.from)))) return false;
-    return verifySignature(pk, 'TX', signingPayload(stx.tx), stx.signature);
+    return verifySignature(pk, 'TX', signingPayload(stx.tx, stx.from, stx.publicKey), stx.signature);
   } catch {
     return false;
   }

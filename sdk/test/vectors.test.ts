@@ -230,12 +230,13 @@ describe('transaction vectors', () => {
       const tx = buildTransaction({ ...v.tx, input });
 
       const rlpTx = encodeTransaction(tx);
-      const payload = signingPayload(tx);
+      const attached = v.attachPublicKey ? k.publicKey : null;
+      const payload = signingPayload(tx, k.address, attached);
       if (v.rlpTx !== undefined) assert.equal(hex(rlpTx), v.rlpTx, 'rlp(tx)');
       if (v.rlpTxKeccak !== undefined) assert.equal(hex(keccak256(rlpTx)), v.rlpTxKeccak);
       if (v.signingPayload !== undefined) assert.equal(hex(payload), v.signingPayload, 'payload');
       if (v.signingPayloadLength !== undefined) assert.equal(payload.length, v.signingPayloadLength);
-      assert.equal(signingHash(tx), v.signingHash, 'signing hash');
+      assert.equal(signingHash(tx, k.address, attached), v.signingHash, 'signing hash');
 
       const stx = signTransaction(tx, k, { attachPublicKey: v.attachPublicKey });
       assert.equal(hex(stx.signature), v.signature, 'signature');

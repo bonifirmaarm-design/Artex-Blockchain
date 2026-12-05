@@ -5,10 +5,10 @@ use crate::inner::{AccountState, Admission, Inner};
 use crate::tx::{PooledTx, is_sufficient_bump, max_cost};
 use artex_crypto::PublicKey;
 use artex_interfaces::{
-    ExecutionError, Executor, PoolError, StateView, Storage, StorageError, TxPool,
+    AccountInfo, ExecutionError, Executor, PoolError, StateView, Storage, StorageError, TxPool,
 };
 use artex_primitives::{
-    Address, Block, MAX_TX_SIZE_BYTES, SignedTransaction, TxHash, next_base_fee,
+    Address, B256, Block, Bytes, MAX_TX_SIZE_BYTES, SignedTransaction, TxHash, U256, next_base_fee,
 };
 use std::collections::BTreeMap;
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -132,11 +132,11 @@ impl Pool {
         Ok(inner.senders.get(&tx.from).and_then(|q| q.key_before(tx.tx.nonce)).cloned())
     }
 
-    /// Run the executor's checks. With a pending key, the signature is
-    /// checked against it and the executor sees a copy carrying the key.
-    /// The signature covers only the transaction body, so attaching the key
-    /// changes nothing it vouches for; the executor then charges intrinsic
-    /// gas for a key registration, which only over-estimates.
+    /// Run the executor's checks. With a pending key, the executor sees a
+    /// state in which that key is already registered for the sender: that is
+    /// exactly the state the transaction executes in, since the registering
+    /// transaction (a lower nonce) runs first. The transaction itself is
+    /// never altered, because its signature covers the key attachment.
     fn validate(
         &self,
         state: &dyn StateView,
@@ -150,12 +150,39 @@ impl Pool {
                 tx.verify_with(key).map_err(|e| {
                     PoolError::Invalid(format!("signature check with the pending key: {e}"))
                 })?;
-                let mut probe = tx.clone();
-                probe.public_key = Some(key.clone());
-                self.executor.validate_transaction(state, &probe, base_fee)
+                let overlay = WithPendingKey { inner: state, sender: tx.from, key };
+                self.executor.validate_transaction(&overlay, tx, base_fee)
             }
         };
         result.map_err(execution)
+    }
+}
+
+/// `inner` with `key` registered for `sender`.
+struct WithPendingKey<'a> {
+    inner: &'a dyn StateView,
+    sender: Address,
+    key: &'a PublicKey,
+}
+
+impl StateView for WithPendingKey<'_> {
+    fn account(&self, address: &Address) -> Result<Option<AccountInfo>, StorageError> {
+        self.inner.account(address)
+    }
+    fn storage(&self, address: &Address, slot: &U256) -> Result<U256, StorageError> {
+        self.inner.storage(address, slot)
+    }
+    fn code(&self, code_hash: &B256) -> Result<Option<Bytes>, StorageError> {
+        self.inner.code(code_hash)
+    }
+    fn public_key(&self, address: &Address) -> Result<Option<PublicKey>, StorageError> {
+        if *address == self.sender {
+            return Ok(Some(self.key.clone()));
+        }
+        self.inner.public_key(address)
+    }
+    fn state_root(&self) -> B256 {
+        self.inner.state_root()
     }
 }
 
