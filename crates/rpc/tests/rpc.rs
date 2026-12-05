@@ -291,8 +291,13 @@ async fn transactions_and_receipts() {
         h.ok("eth_getTransactionByBlockNumberAndIndex", json!(["0x9", "0x0"])).await,
         Value::Null
     );
+    assert_eq!(
+        h.ok("eth_getRawTransactionByHash", json!([hash(0)])).await,
+        hex(&txs[0].encode_bytes())
+    );
     let unknown = h256(&B256::repeat_byte(5));
     assert_eq!(h.ok("eth_getTransactionByHash", json!([unknown])).await, Value::Null);
+    assert_eq!(h.ok("eth_getRawTransactionByHash", json!([unknown])).await, Value::Null);
     assert_eq!(h.ok("eth_getTransactionReceipt", json!([unknown])).await, Value::Null);
 
     // The contract creation.
@@ -362,6 +367,7 @@ async fn send_raw_transaction_validates_and_inserts() {
     assert_eq!(pending["transactionIndex"], Value::Null);
     assert_eq!(pending["gasPrice"], pending["maxFeePerGas"]);
     assert_eq!(pending["input"], "0x6869");
+    assert_eq!(h.ok("eth_getRawTransactionByHash", json!([tx_hash])).await, raw);
 
     let (code, msg, _) = h.err("eth_sendRawTransaction", json!([raw])).await;
     assert_eq!((code, msg.as_str()), (SERVER_ERROR, "already known"));

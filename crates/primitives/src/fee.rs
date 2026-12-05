@@ -15,9 +15,12 @@ pub const MAX_TX_SIZE_BYTES: usize = 128 * 1024;
 pub const MAX_BLOCK_SIZE_BYTES: usize = 8 * 1024 * 1024;
 
 /// Base fee of the child of `parent` (EIP-1559, with a floor).
+///
+/// `gas_used` is clamped to `gas_limit`: a valid header never exceeds it,
+/// and an invalid one must not be able to push the fee up by more than 1/8.
 pub fn next_base_fee(parent: &Header) -> u64 {
     let base = u128::from(parent.base_fee_per_gas);
-    let used = u128::from(parent.gas_used);
+    let used = u128::from(parent.gas_used.min(parent.gas_limit));
     let target = u128::from(parent.gas_limit / ELASTICITY_MULTIPLIER);
     let denom = u128::from(BASE_FEE_MAX_CHANGE_DENOMINATOR);
     let next = if target == 0 || used == target {
@@ -92,5 +95,16 @@ mod tests {
         assert_eq!(next_base_fee(&p), u64::MAX);
         p.gas_limit = 0;
         assert_eq!(next_base_fee(&p), u64::MAX);
+    }
+
+    /// PoC: a header claiming more gas than its limit (never valid) made the
+    /// next base fee jump from 1 gwei straight to `u64::MAX`, pricing every
+    /// transaction out for ~180 blocks. The increase stays capped at 1/8.
+    #[test]
+    fn gas_used_above_limit_cannot_explode_base_fee() {
+        let full = next_base_fee(&parent(G, 30_000_000));
+        for used in [30_000_001, 60_000_000, u64::MAX] {
+            assert_eq!(next_base_fee(&parent(G, used)), full, "used {used}");
+        }
     }
 }
