@@ -157,6 +157,8 @@ pub struct RunningNode {
     producing: bool,
     stop: watch::Sender<bool>,
     tasks: Vec<JoinHandle<()>>,
+    /// References to the storage held by `node` itself.
+    storage_refs: usize,
 }
 
 impl core::fmt::Debug for RunningNode {
@@ -231,7 +233,9 @@ impl RunningNode {
     }
 
     /// Stop block production, consensus, RPC and the network, and wait
-    /// for background tasks.
+    /// for background tasks. When it returns the database is closed (or a
+    /// warning says which grace period ran out), so the same data directory
+    /// can be opened again.
     pub async fn shutdown(mut self) {
         self.stop.send_replace(true);
         if let Some(engine) = self.consensus.take() {
@@ -249,6 +253,17 @@ impl RunningNode {
             if tokio::time::timeout(TASK_SHUTDOWN_GRACE, task).await.is_err() {
                 abort.abort();
             }
+        }
+        // Blocking jobs already running (a block import, a proposal being
+        // built) still hold the storage; let them finish.
+        let now = tokio::time::Instant::now();
+        let deadline = now.checked_add(TASK_SHUTDOWN_GRACE).unwrap_or(now);
+        while Arc::strong_count(&self.node.storage) > self.storage_refs {
+            if tokio::time::Instant::now() >= deadline {
+                tracing::warn!("background jobs still hold the database after shutdown");
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }
 }
@@ -287,6 +302,7 @@ pub async fn start(node: Node, opts: NodeOptions) -> Result<RunningNode, NodeErr
     let (stop, stop_rx) = watch::channel(false);
     let mut tasks = Vec::new();
     let chain_id = node.genesis.chain_id;
+    let storage_refs = Arc::strong_count(&node.storage);
     let validator = active_validator(&node, opts.validator_key.as_ref());
     if opts.network.is_some() && validator.is_some() && opts.wal_dir.is_none() {
         return Err(NodeError::Config("a validator needs a consensus WAL directory".into()));
@@ -309,6 +325,7 @@ pub async fn start(node: Node, opts: NodeOptions) -> Result<RunningNode, NodeErr
             &runtime,
             stop_rx.clone(),
         );
+        tasks.extend(handler.take_workers());
         let mut config = NetworkConfig::new(net.listen, chain_id);
         config.bootstrap_peers = net.bootstrap;
         config.max_peers = net.max_peers;
@@ -375,7 +392,17 @@ pub async fn start(node: Node, opts: NodeOptions) -> Result<RunningNode, NodeErr
         rpc = Some(handle);
     }
 
-    Ok(RunningNode { node, network, sync, rpc, consensus: engine, producing, stop, tasks })
+    Ok(RunningNode {
+        node,
+        network,
+        sync,
+        rpc,
+        consensus: engine,
+        producing,
+        stop,
+        tasks,
+        storage_refs,
+    })
 }
 
 fn spawn_sync_ticker(

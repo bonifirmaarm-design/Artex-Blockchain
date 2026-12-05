@@ -14,7 +14,7 @@ use artex_primitives::{
 };
 use artex_storage::Store;
 use artex_txpool::{Pool, PoolConfig};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 const CHAIN_ID: u64 = 4242;
 const GENESIS_MS: u64 = 1_700_000_000_000;
@@ -32,6 +32,7 @@ impl Clock for FixedClock {
 struct CountingExecutor {
     inner: EvmExecutor,
     executions: Arc<AtomicUsize>,
+    overshoot: Arc<AtomicBool>,
 }
 
 impl Executor for CountingExecutor {
@@ -43,7 +44,11 @@ impl Executor for CountingExecutor {
         strict: bool,
     ) -> Result<ExecutionOutcome, ExecutionError> {
         self.executions.fetch_add(1, Ordering::SeqCst);
-        self.inner.execute(state, env, txs, strict)
+        let mut outcome = self.inner.execute(state, env, txs, strict)?;
+        if self.overshoot.load(Ordering::SeqCst) && !outcome.included.is_empty() {
+            outcome.gas_used = env.gas_limit + 1;
+        }
+        Ok(outcome)
     }
 
     fn validate_transaction(
@@ -72,6 +77,7 @@ struct Fixture {
     validators: Vec<Keypair>,
     user: Keypair,
     executions: Arc<AtomicUsize>,
+    overshoot: Arc<AtomicBool>,
     clock: Arc<FixedClock>,
 }
 
@@ -109,16 +115,18 @@ fn fixture(n: usize) -> Fixture {
     let set = genesis.validate().unwrap();
     let storage: Arc<dyn Storage> = Arc::new(store);
     let executions = Arc::new(AtomicUsize::new(0));
+    let overshoot = Arc::new(AtomicBool::new(false));
     let executor: Arc<dyn Executor> = Arc::new(CountingExecutor {
         inner: EvmExecutor::new(CHAIN_ID),
         executions: Arc::clone(&executions),
+        overshoot: Arc::clone(&overshoot),
     });
     let pool: Arc<dyn TxPool> =
         Arc::new(Pool::new(PoolConfig::default(), Arc::clone(&executor), Arc::clone(&storage)));
     let clock = Arc::new(FixedClock(AtomicU64::new(GENESIS_MS + 60_000)));
     let app = NodeApp::new(CHAIN_ID, Arc::clone(&storage), executor, Arc::clone(&pool), set)
         .with_clock(Arc::clone(&clock) as Arc<dyn Clock>);
-    Fixture { app, storage, pool, validators, user: user_key(), executions, clock }
+    Fixture { app, storage, pool, validators, user: user_key(), executions, overshoot, clock }
 }
 
 fn transfer(key: &Keypair, nonce: u64, to: Address, value: u64) -> SignedTransaction {
@@ -428,4 +436,61 @@ fn import_certified_checks_the_certificate_first() {
     );
     b.app.import_certified(&block, &a.quorum_certificate(&block)).unwrap();
     assert_eq!(b.head(), block.header);
+}
+
+fn tx_with(key: &Keypair, nonce: u64, gas_limit: u64, tip: u128) -> SignedTransaction {
+    Transaction {
+        chain_id: CHAIN_ID,
+        nonce,
+        max_priority_fee_per_gas: tip,
+        max_fee_per_gas: 100_000_000_000,
+        gas_limit,
+        to: TxKind::Call(Address::repeat_byte(0x33)),
+        value: U256::from(1u64),
+        input: Bytes::new(),
+    }
+    // Later nonces are admitted before the first one registers the key.
+    .sign(key, true)
+    .unwrap()
+}
+
+#[test]
+fn a_huge_gas_limit_does_not_crowd_out_the_block() {
+    // The pool budgets by gas limits: a transaction asking for the whole
+    // block (with the best tip) must not leave the block nearly empty.
+    let f = fixture(1);
+    f.pool.insert(tx_with(&f.user, 0, GAS_LIMIT, 50_000_000_000)).unwrap();
+    for nonce in 1..5 {
+        f.pool.insert(tx_with(&f.user, nonce, 200_000, 1_000_000_000)).unwrap();
+    }
+    let block = f.propose_block();
+    assert_eq!(block.transactions.len(), 5);
+    assert!(block.header.gas_used <= block.header.gas_limit);
+    assert!(block.length() <= MAX_BLOCK_SIZE_BYTES);
+    fixture(1).app.verify(&block).unwrap();
+
+    // A second whole-block transaction no longer fits after the first and
+    // is left out (as is everything after it from the same sender).
+    let g = fixture(1);
+    g.pool.insert(tx_with(&g.user, 0, GAS_LIMIT, 50_000_000_000)).unwrap();
+    g.pool.insert(tx_with(&g.user, 1, GAS_LIMIT, 50_000_000_000)).unwrap();
+    g.pool.insert(tx_with(&g.user, 2, 200_000, 1_000_000_000)).unwrap();
+    let block = g.propose_block();
+    assert_eq!(block.transactions.len(), 1);
+    assert!(block.header.gas_used <= block.header.gas_limit);
+}
+
+#[test]
+fn a_proposal_over_the_limits_is_trimmed() {
+    // An executor that reports more gas than the block allows: the proposal
+    // falls back to an empty block instead of breaking the rules.
+    let f = fixture(1);
+    f.pool.insert(transfer(&f.user, 0, Address::repeat_byte(1), 5)).unwrap();
+    f.overshoot.store(true, Ordering::SeqCst);
+    let block = f.propose_block();
+    assert!(block.transactions.is_empty());
+    assert!(block.header.gas_used <= block.header.gas_limit);
+    // The full attempt, one trimmed attempt, then the empty block.
+    assert_eq!(f.executions.load(Ordering::SeqCst), 3);
+    fixture(1).app.verify(&block).unwrap();
 }

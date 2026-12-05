@@ -1,0 +1,13 @@
+# Build context of docker/Dockerfile (the repository root): only what
+# cargo needs.
+.git
+.claude
+target
+data
+testnet
+docker
+docs
+explorer
+sdk
+**/node_modules
+**/*.swp

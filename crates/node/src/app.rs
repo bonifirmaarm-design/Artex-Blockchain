@@ -8,12 +8,12 @@
 
 use alloy_rlp::Encodable;
 use artex_interfaces::{
-    AppError, Application, BlockEnv, ExecutionError, Executor, ProposalContext, StateChanges,
-    Storage, StorageError, TxPool,
+    AppError, Application, BlockEnv, ExecutionError, ExecutionOutcome, Executor, ProposalContext,
+    StateChanges, Storage, StorageError, TxPool,
 };
 use artex_primitives::{
     B256, Block, Bloom, Bytes, CommitCertificate, Header, MAX_BLOCK_SIZE_BYTES, ProposedBlock,
-    Receipt, ValidatorSet, next_base_fee, receipts_root, tx_root,
+    Receipt, SignedTransaction, ValidatorSet, next_base_fee, receipts_root, tx_root,
 };
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -27,9 +27,48 @@ pub const MAX_FUTURE_DRIFT_MS: u64 = 10_000;
 /// stays within [`MAX_BLOCK_SIZE_BYTES`].
 pub const BLOCK_OVERHEAD_BYTES: usize = 16 * 1024;
 
+/// The pool budgets by the sum of gas *limits*, while a block is bounded by
+/// gas *used*: proposals ask the pool for this many block gas limits and let
+/// execution drop what no longer fits, so one transaction with a huge gas
+/// limit cannot crowd out the rest of the block.
+pub const SELECT_GAS_FACTOR: u64 = 4;
+
 /// Number of executed-but-uncommitted blocks remembered (proposals and
 /// verified blocks of several rounds at the same height).
 const CACHE_CAPACITY: usize = 4;
+
+/// Re-executions of a trimmed proposal before falling back to an empty one.
+const MAX_TRIMS: u32 = 2;
+
+/// RLP size of the proposer signature (string header + bytes).
+const SIGNATURE_RLP_LEN: usize = artex_crypto::SIGNATURE_LEN.saturating_add(3);
+/// Upper bound of an RLP list header.
+const LIST_HEADER_MAX: usize = 9;
+
+/// Upper bound of the encoded size of `header` + `txs` once sealed.
+fn sealed_size(header: &Header, txs: &[SignedTransaction]) -> usize {
+    txs.iter()
+        .map(Encodable::length)
+        .fold(header.length(), usize::saturating_add)
+        .saturating_add(SIGNATURE_RLP_LEN)
+        .saturating_add(LIST_HEADER_MAX.saturating_mul(2))
+}
+
+/// The longest prefix of `outcome.included` that fits `gas_limit` and the
+/// transaction byte budget.
+fn fitting_prefix(outcome: &ExecutionOutcome, gas_limit: u64) -> Vec<SignedTransaction> {
+    let budget = MAX_BLOCK_SIZE_BYTES.saturating_sub(BLOCK_OVERHEAD_BYTES);
+    let mut bytes = 0usize;
+    let mut out = Vec::new();
+    for (tx, receipt) in outcome.included.iter().zip(&outcome.receipts) {
+        bytes = bytes.saturating_add(tx.length());
+        if bytes > budget || receipt.cumulative_gas_used > gas_limit {
+            break;
+        }
+        out.push(tx.clone());
+    }
+    out
+}
 
 /// Default `extra_data` of proposed blocks.
 const DEFAULT_EXTRA_DATA: &[u8] = concat!("artex/", env!("CARGO_PKG_VERSION")).as_bytes();
@@ -181,20 +220,18 @@ impl NodeApp {
     }
 
     /// Import a finalised block received from a peer (block sync): the
-    /// certificate is checked against the validator set, the block gets the
-    /// full [`Application::verify`], then it is committed. Blocks at or below
-    /// the head that are already stored are accepted as no-ops.
+    /// certificate is checked against the validator set first, then the
+    /// block is committed with every header rule (except the clock) and a
+    /// strict re-execution. All of it happens under the block lock, so a
+    /// consensus commit of the same block in between is a no-op, not an
+    /// error. Blocks at or below the head that are already stored are
+    /// accepted as no-ops.
     pub fn import_certified(
         &self,
         block: &Block,
         certificate: &CommitCertificate,
     ) -> Result<(), AppError> {
         self.check_certificate(block, certificate)?;
-        let head = self.storage.head()?;
-        if block.header.number <= head.number {
-            return self.check_already_committed(block);
-        }
-        self.verify(block)?;
         self.commit(block, certificate)
     }
 
@@ -404,11 +441,6 @@ impl Application for NodeApp {
         let timestamp_ms = ctx.timestamp_ms.max(parent.timestamp_ms.saturating_add(1));
         let base_fee = next_base_fee(&parent);
         let gas_limit = parent.gas_limit;
-        let candidates = self.pool.select(
-            base_fee,
-            gas_limit,
-            MAX_BLOCK_SIZE_BYTES.saturating_sub(BLOCK_OVERHEAD_BYTES),
-        );
         let env = BlockEnv {
             chain_id: self.chain_id,
             number,
@@ -417,41 +449,66 @@ impl Application for NodeApp {
             gas_limit,
             base_fee_per_gas: base_fee,
         };
-        let state = self.storage.latest_state()?;
-        if state.state_root() != parent.state_root {
-            return Err(AppError::Storage(StorageError::InvalidData(
-                "head moved while building a proposal".into(),
-            )));
+        // Over-select by gas limit; non-strict execution skips transactions
+        // whose gas limit exceeds the gas left in the block.
+        let mut candidates = self.pool.select(
+            base_fee,
+            gas_limit.saturating_mul(SELECT_GAS_FACTOR),
+            MAX_BLOCK_SIZE_BYTES.saturating_sub(BLOCK_OVERHEAD_BYTES),
+        );
+        let mut trims = 0u32;
+        loop {
+            let state = self.storage.latest_state()?;
+            if state.state_root() != parent.state_root {
+                return Err(AppError::Storage(StorageError::InvalidData(
+                    "head moved while building a proposal".into(),
+                )));
+            }
+            let outcome = self.executor.execute(state.as_ref(), &env, &candidates, false)?;
+            drop(state);
+            let header = Header {
+                chain_id: self.chain_id,
+                parent_hash: parent.hash(),
+                number,
+                timestamp_ms,
+                proposer: ctx.proposer,
+                validators_hash: set.hash(),
+                state_root: self.storage.state_root_with(&outcome.changes)?,
+                tx_root: tx_root(&outcome.included),
+                receipts_root: receipts_root(&outcome.receipts),
+                logs_bloom: logs_bloom(&outcome.receipts),
+                gas_used: outcome.gas_used,
+                gas_limit,
+                base_fee_per_gas: base_fee,
+                extra_data: self.extra_data.clone(),
+            };
+            let size = sealed_size(&header, &outcome.included);
+            if outcome.gas_used <= gas_limit && size <= MAX_BLOCK_SIZE_BYTES {
+                for r in &outcome.rejected {
+                    tracing::debug!(tx = %r.hash, reason = %r.reason, "transaction left out of the proposal");
+                }
+                self.remember(Executed {
+                    block_hash: header.hash(),
+                    parent_hash: header.parent_hash,
+                    receipts: outcome.receipts,
+                    changes: outcome.changes,
+                });
+                return Ok(ProposedBlock { header, transactions: outcome.included });
+            }
+            // Only reachable with an executor that overshoots: trim and
+            // execute again, falling back to an empty block.
+            if candidates.is_empty() {
+                return Err(invalid("even an empty block exceeds the block limits"));
+            }
+            tracing::warn!(
+                gas_used = outcome.gas_used,
+                size,
+                "proposal exceeds the block limits; trimming"
+            );
+            trims = trims.saturating_add(1);
+            candidates =
+                if trims >= MAX_TRIMS { Vec::new() } else { fitting_prefix(&outcome, gas_limit) };
         }
-        let outcome = self.executor.execute(state.as_ref(), &env, &candidates, false)?;
-        drop(state);
-        for r in &outcome.rejected {
-            tracing::debug!(tx = %r.hash, reason = %r.reason, "transaction left out of the proposal");
-        }
-        let state_root = self.storage.state_root_with(&outcome.changes)?;
-        let header = Header {
-            chain_id: self.chain_id,
-            parent_hash: parent.hash(),
-            number,
-            timestamp_ms,
-            proposer: ctx.proposer,
-            validators_hash: set.hash(),
-            state_root,
-            tx_root: tx_root(&outcome.included),
-            receipts_root: receipts_root(&outcome.receipts),
-            logs_bloom: logs_bloom(&outcome.receipts),
-            gas_used: outcome.gas_used,
-            gas_limit,
-            base_fee_per_gas: base_fee,
-            extra_data: self.extra_data.clone(),
-        };
-        self.remember(Executed {
-            block_hash: header.hash(),
-            parent_hash: header.parent_hash,
-            receipts: outcome.receipts,
-            changes: outcome.changes,
-        });
-        Ok(ProposedBlock { header, transactions: outcome.included })
     }
 
     fn verify(&self, block: &Block) -> Result<(), AppError> {

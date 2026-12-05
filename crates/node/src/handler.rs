@@ -14,6 +14,7 @@ use artex_interfaces::{Network, NetworkHandler, PeerId, PoolError, Topic, TxPool
 use artex_primitives::{Block, Bytes, MAX_TX_SIZE_BYTES, SignedTransaction, TxHash};
 use std::sync::{Arc, OnceLock, PoisonError, RwLock, Weak};
 use tokio::sync::{Mutex as AsyncMutex, mpsc, watch};
+use tokio::task::JoinHandle;
 
 /// Gossiped transactions waiting for validation; more are dropped.
 const TX_QUEUE_CAPACITY: usize = 4_096;
@@ -124,6 +125,7 @@ pub struct NodeHandler {
     sync: Arc<SyncManager>,
     consensus: RwLock<Arc<dyn ConsensusSink>>,
     txs: mpsc::Sender<IncomingTx>,
+    workers: std::sync::Mutex<Vec<JoinHandle<()>>>,
 }
 
 impl core::fmt::Debug for NodeHandler {
@@ -146,15 +148,28 @@ impl NodeHandler {
     ) -> Arc<Self> {
         let (txs, rx) = mpsc::channel(TX_QUEUE_CAPACITY);
         let rx = Arc::new(AsyncMutex::new(rx));
-        for _ in 0..TX_WORKERS {
-            runtime.spawn(tx_worker(
-                Arc::clone(&rx),
-                Arc::clone(&pool),
-                Arc::clone(&network),
-                stop.clone(),
-            ));
-        }
-        Arc::new(Self { sync, consensus: RwLock::new(Arc::new(NoConsensus)), txs })
+        let workers = (0..TX_WORKERS)
+            .map(|_| {
+                runtime.spawn(tx_worker(
+                    Arc::clone(&rx),
+                    Arc::clone(&pool),
+                    Arc::clone(&network),
+                    stop.clone(),
+                ))
+            })
+            .collect();
+        Arc::new(Self {
+            sync,
+            consensus: RwLock::new(Arc::new(NoConsensus)),
+            txs,
+            workers: std::sync::Mutex::new(workers),
+        })
+    }
+
+    /// The transaction validation workers, for the caller to await at
+    /// shutdown (they hold the pool, and through it the database).
+    pub fn take_workers(&self) -> Vec<JoinHandle<()>> {
+        std::mem::take(&mut *self.workers.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
     /// Route consensus messages to `engine`.

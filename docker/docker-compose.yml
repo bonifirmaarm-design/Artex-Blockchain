@@ -1,0 +1,77 @@
+# A four-validator Artex testnet with the block explorer.
+#
+#   docker compose -f docker/docker-compose.yml up -d --build
+#
+# RPC:       node0 http://127.0.0.1:8545, node1 :8546, node2 :8547, node3 :8548
+# Explorer:  http://127.0.0.1:8080 (talks to node0 from the browser)
+# Faucet:    docker compose -f docker/docker-compose.yml exec node0 \
+#              artex-wallet --rpc http://node0:8545 send \
+#              --key /testnet/faucet.key --to 0xADDRESS --value 100
+#
+# The first start generates keys, genesis.json and the node configs into
+# the `testnet` volume; `down -v` deletes the chain and all keys.
+
+name: artex-testnet
+
+x-node: &node
+  image: artex-node:local
+  restart: unless-stopped
+  volumes:
+    - testnet:/testnet
+  environment:
+    RUST_LOG: ${RUST_LOG:-info}
+  depends_on:
+    init:
+      condition: service_completed_successfully
+  stop_grace_period: 20s
+
+services:
+  init:
+    image: artex-node:local
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    volumes:
+      - testnet:/testnet
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - >-
+        test -f /testnet/genesis.json ||
+        artex-node testnet --validators 4 --out /testnet
+        --hosts node0,node1,node2,node3 --chain-id ${CHAIN_ID:-7777}
+    restart: "no"
+
+  node0:
+    <<: *node
+    command: ["run", "--config", "/testnet/node0/config.toml"]
+    ports:
+      - "127.0.0.1:8545:8545"
+
+  node1:
+    <<: *node
+    command: ["run", "--config", "/testnet/node1/config.toml"]
+    ports:
+      - "127.0.0.1:8546:8545"
+
+  node2:
+    <<: *node
+    command: ["run", "--config", "/testnet/node2/config.toml"]
+    ports:
+      - "127.0.0.1:8547:8545"
+
+  node3:
+    <<: *node
+    command: ["run", "--config", "/testnet/node3/config.toml"]
+    ports:
+      - "127.0.0.1:8548:8545"
+
+  explorer:
+    image: nginx:1.29-alpine
+    restart: unless-stopped
+    volumes:
+      - ../explorer:/usr/share/nginx/html:ro
+    ports:
+      - "127.0.0.1:8080:80"
+
+volumes:
+  testnet:
