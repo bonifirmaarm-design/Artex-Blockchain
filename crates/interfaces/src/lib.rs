@@ -30,7 +30,9 @@ mod storage;
 mod txpool;
 
 pub use application::{AppError, Application, ProposalContext};
-pub use execution::{BlockEnv, ExecutionError, ExecutionOutcome, Executor, RejectedTx};
+pub use execution::{
+    BlockEnv, CallRequest, CallResult, ExecutionError, ExecutionOutcome, Executor, RejectedTx,
+};
 pub use network::{Network, NetworkError, NetworkHandler, PeerId, Topic};
 pub use storage::{
     AccountChange, AccountInfo, BlockStore, StateChanges, StateStore, StateView, Storage,

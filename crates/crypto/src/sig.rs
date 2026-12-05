@@ -35,6 +35,9 @@ pub enum Domain {
     ConsensusVote,
     /// A node identity proof during the peer-to-peer handshake.
     PeerHandshake,
+    /// An arbitrary user message verified by a smart contract through the
+    /// ML-DSA precompile (permits, meta-transactions, off-chain orders).
+    Message,
 }
 
 impl Domain {
@@ -45,6 +48,7 @@ impl Domain {
             Domain::BlockProposal => b"ARTEX-BLOCK-v1",
             Domain::ConsensusVote => b"ARTEX-VOTE-v1",
             Domain::PeerHandshake => b"ARTEX-P2P-v1",
+            Domain::Message => b"ARTEX-MSG-v1",
         }
     }
 }
@@ -273,6 +277,7 @@ mod tests {
             Domain::BlockProposal,
             Domain::ConsensusVote,
             Domain::PeerHandshake,
+            Domain::Message,
         ];
         for signed in all {
             let sig = k.sign(signed, b"m").unwrap();

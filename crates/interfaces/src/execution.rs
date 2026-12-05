@@ -1,7 +1,7 @@
 //! Transaction execution (the EVM).
 
 use crate::{StateChanges, StateView, StorageError};
-use artex_primitives::{Address, Receipt, SignedTransaction, TxHash};
+use artex_primitives::{Address, Bytes, Log, Receipt, SignedTransaction, TxHash, TxKind, U256};
 
 /// Execution failures that make a whole block invalid.
 #[derive(Debug, thiserror::Error)]
@@ -67,6 +67,38 @@ pub struct ExecutionOutcome {
     pub changes: StateChanges,
 }
 
+/// A read-only call: `eth_call` and the basis of `eth_estimateGas`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallRequest {
+    /// Caller; the zero address if absent.
+    pub from: Option<Address>,
+    /// Callee, or `Create` to simulate a deployment.
+    pub to: TxKind,
+    /// Native coin sent with the call.
+    pub value: U256,
+    /// Call data / init code.
+    pub input: Bytes,
+    /// Gas limit; the block gas limit if absent.
+    pub gas_limit: Option<u64>,
+    /// Gas price; zero (no balance needed for fees) if absent.
+    pub gas_price: Option<u128>,
+}
+
+/// Outcome of a read-only call. Nothing is written to state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallResult {
+    /// Whether execution succeeded (false on revert or halt).
+    pub success: bool,
+    /// Return data, or revert data when `success` is false.
+    pub output: Bytes,
+    /// Gas the equivalent transaction would use, **including** the
+    /// post-quantum intrinsic costs (signature verification, and key
+    /// registration if `from` has no key registered yet).
+    pub gas_used: u64,
+    /// Logs the call would emit.
+    pub logs: Vec<Log>,
+}
+
 /// Deterministic transaction executor.
 ///
 /// Every honest node must produce byte-identical outcomes for the same
@@ -98,4 +130,12 @@ pub trait Executor: Send + Sync {
         tx: &SignedTransaction,
         base_fee_per_gas: u64,
     ) -> Result<(), ExecutionError>;
+
+    /// Simulate a call without a signature and without writing state.
+    fn call(
+        &self,
+        state: &dyn StateView,
+        env: &BlockEnv,
+        request: &CallRequest,
+    ) -> Result<CallResult, ExecutionError>;
 }

@@ -15,6 +15,14 @@ use artex_crypto::PublicKey;
 /// Created at genesis with nonce 1 so it is never pruned as empty.
 pub const KEY_REGISTRY_ADDRESS: Address = address!("0x0000000000000000000000000000000000005051");
 
+/// Precompile that verifies an ML-DSA-65 signature from a smart contract.
+///
+/// Input: `public_key (1952 bytes) || signature (3309 bytes) || message`.
+/// The signature must be made in [`artex_crypto::Domain::Message`].
+/// Output: 32 bytes, `1` (valid) or `0` (invalid), right-aligned.
+pub const ML_DSA_VERIFY_PRECOMPILE: Address =
+    address!("0x0000000000000000000000000000000000005052");
+
 /// Storage slot of `account` in the key registry.
 pub fn key_registry_slot(account: &Address) -> U256 {
     U256::from_be_bytes(keccak256(account).0)

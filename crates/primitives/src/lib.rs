@@ -6,6 +6,7 @@
 
 mod block;
 mod consensus;
+mod fee;
 mod genesis;
 mod merkle;
 mod receipt;
@@ -20,10 +21,16 @@ pub use consensus::{
     CertificateError, CommitCertificate, CommitSignature, Validator, ValidatorSet,
     ValidatorSetError, Vote, VoteKind,
 };
+pub use fee::{
+    BASE_FEE_MAX_CHANGE_DENOMINATOR, ELASTICITY_MULTIPLIER, MAX_BLOCK_SIZE_BYTES,
+    MAX_TX_SIZE_BYTES, MIN_BASE_FEE_PER_GAS, next_base_fee,
+};
 pub use genesis::{Genesis, GenesisAccount, GenesisError};
 pub use merkle::merkle_root;
 pub use receipt::{Receipt, receipts_root};
-pub use system::{KEY_REGISTRY_ADDRESS, key_commitment, key_registry_slot};
+pub use system::{
+    KEY_REGISTRY_ADDRESS, ML_DSA_VERIFY_PRECOMPILE, key_commitment, key_registry_slot,
+};
 pub use transaction::{PQ_TX_TYPE, SignedTransaction, Transaction, TxError};
 
 /// Hash of a transaction.
