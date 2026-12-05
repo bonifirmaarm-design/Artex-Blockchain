@@ -2,7 +2,7 @@
 
 use crate::codec::{db, decode_account, decode_b256, decode_u256, slot_from_key, storage_range};
 use crate::tables::{ACCOUNTS, STORAGE, STORAGE_ROOTS};
-use alloy_primitives::{Address, B256, U256, keccak256};
+use alloy_primitives::{Address, B256, KECCAK256_EMPTY, U256, keccak256};
 use alloy_trie::root::{state_root_unhashed, storage_root_unhashed};
 use alloy_trie::{EMPTY_ROOT_HASH, TrieAccount};
 use artex_interfaces::{AccountChange, StateChanges, StorageError};
@@ -27,6 +27,25 @@ pub(crate) fn effective_changes(
 ) -> Result<StateChanges, StorageError> {
     let mut out = changes.clone();
     let mut registry_writes = BTreeMap::new();
+
+    // The registry's slots commit to every registered key, and only this
+    // module writes them. Execution may change nothing but its balance
+    // (coins can be sent to any address); anything else would forge or
+    // erase key commitments.
+    match changes.accounts.get(&KEY_REGISTRY_ADDRESS) {
+        None => {}
+        Some(AccountChange::Updated { info, wipe_storage, storage, code, public_key })
+            if !wipe_storage
+                && storage.is_empty()
+                && code.is_none()
+                && public_key.is_none()
+                && info.code_hash == KECCAK256_EMPTY => {}
+        Some(_) => {
+            return Err(StorageError::InvalidData(
+                "only the protocol may write the key registry".into(),
+            ));
+        }
+    }
 
     for (address, change) in &changes.accounts {
         let AccountChange::Updated { info, code, public_key, .. } = change else {
@@ -70,6 +89,7 @@ pub(crate) fn effective_changes(
     }
     match out.accounts.get_mut(&KEY_REGISTRY_ADDRESS) {
         Some(AccountChange::Updated { storage, .. }) => storage.extend(registry_writes),
+        // Unreachable: a `Deleted` registry was refused above.
         _ => return Err(StorageError::InvalidData("key registry cannot be deleted".into())),
     }
     Ok(out)

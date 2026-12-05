@@ -16,6 +16,9 @@ use artex_primitives::{
 };
 use std::collections::BTreeMap;
 
+mod audit;
+mod model;
+
 const CHAIN: u64 = 7777;
 
 fn alice() -> Keypair {
