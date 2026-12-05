@@ -13,7 +13,7 @@
 use crate::message::{ConsensusMessage, Decision, Proposal, SignedVote};
 use crate::votes::{AddVote, VoteSet};
 use crate::wal::WalRecord;
-use artex_crypto::Keypair;
+use artex_crypto::{Domain, Keypair};
 use artex_interfaces::PeerId;
 use artex_primitives::{
     Address, B256, Block, CommitCertificate, CommitSignature, Header, ProposedBlock, ValidatorSet,
@@ -40,6 +40,9 @@ pub const MAX_FUTURE_BLOCK_MESSAGES: usize = 8;
 pub const DECISION_CACHE: usize = 8;
 /// At most this many decisions sent to lagging peers per rebroadcast tick.
 pub const MAX_DECISION_REPLIES_PER_TICK: usize = 32;
+/// At most this many of them go to the same peer per tick (still faster
+/// than the chain grows, so a lagging peer catches up).
+const MAX_DECISION_REPLIES_PER_PEER: usize = 4;
 /// At most this many pieces of evidence are kept in memory.
 pub const MAX_EVIDENCE: usize = 1024;
 /// Our own messages from this many rounds back are re-sent on every tick.
@@ -178,12 +181,23 @@ pub enum Evidence {
         second: SignedVote,
     },
     /// Two different proposals for the same height and round.
+    ///
+    /// Their blocks are kept without transactions: both signatures cover
+    /// only the header hash (which commits to the transactions through
+    /// `tx_root`), so the proof still verifies, and a Byzantine proposer
+    /// cannot make us hold two full blocks per piece of evidence.
     ConflictingProposals {
         /// The proposal received first.
         first: Box<Proposal>,
         /// The conflicting proposal.
         second: Box<Proposal>,
     },
+}
+
+/// `p` with its block's transactions dropped, for evidence (see
+/// [`Evidence::ConflictingProposals`]).
+fn without_transactions(p: Proposal) -> Proposal {
+    Proposal { block: Block { transactions: Vec::new(), ..p.block }, ..p }
 }
 
 impl Evidence {
@@ -715,15 +729,19 @@ impl StateMachine {
         if !self.accepts_round_from(proposer_index, round) {
             return;
         }
+        // Such a header is never valid. Dropping it here keeps oversized
+        // blocks out of storage and evidence (the extra data is covered by
+        // the signatures, so it could not be stripped from evidence later).
+        if p.block.header.extra_data.len() > Header::MAX_EXTRA_DATA {
+            return;
+        }
         let key = p.dedupe_key();
         if self.seen.contains(&key) {
             return;
         }
-        // Not covered by the proposal signature, so a relay could have
-        // tampered with these: drop the message without blaming the proposer.
-        if !p.block.tx_root_matches() {
-            return;
-        }
+        // Signatures first: they only need the header hash, while checking
+        // the transactions hashes the whole block (up to megabytes), which a
+        // forged message must not make us do.
         let Some(proposer) = self.validators.get(proposer_index) else { return };
         if p.verify(self.chain_id, &proposer.public_key).is_err() {
             return;
@@ -732,6 +750,11 @@ impl StateMachine {
             self.validators.index_of(&p.block.header.proposer).and_then(|i| self.validators.get(i))
             && p.block.verify_signature(&builder.public_key).is_err()
         {
+            return;
+        }
+        // Not covered by the proposal signature, so a relay could have
+        // tampered with these: drop the message without blaming the proposer.
+        if !p.block.tx_root_matches() {
             return;
         }
         self.seen.insert(key);
@@ -752,8 +775,10 @@ impl StateMachine {
         }
         let block = stored.then(|| p.block.clone());
         if let Some(first) = conflict {
-            let evidence =
-                Evidence::ConflictingProposals { first: Box::new(first), second: Box::new(p) };
+            let evidence = Evidence::ConflictingProposals {
+                first: Box::new(without_transactions(first)),
+                second: Box::new(without_transactions(p)),
+            };
             self.record_evidence(proposer_index, round, PROPOSAL_KIND, evidence, out);
         }
         if let Some(block) = block {
@@ -807,24 +832,63 @@ impl StateMachine {
             return;
         }
         // Duplicates (retransmissions) and floods of conflicting votes are
-        // dropped before paying for a signature check.
-        if self
-            .rounds
-            .get(&round)
-            .is_some_and(|rs| !rs.votes(kind).accepts(index, &vote.block_hash))
-        {
-            return;
-        }
+        // dropped before paying for a signature check. The exception is a
+        // prevote that a proof-of-lock we were shown needs: an equivocator
+        // that signed many prevotes in the round could otherwise fill our
+        // slots with junk first, hide the one vote the proof counts, and
+        // keep the honest node locked on that proof from ever convincing us
+        // (halting the height for good).
+        let rs = self.rounds.get(&round);
+        let past_cap = match rs {
+            Some(rs) if !rs.votes(kind).accepts(index, &vote.block_hash) => {
+                if kind != VoteKind::Prevote
+                    || !rs.prevotes.accepts_past_cap(index, &vote.block_hash)
+                    || !self.proof_of_lock_claimed(round, &vote.block_hash)
+                {
+                    return;
+                }
+                true
+            }
+            _ => false,
+        };
         if sv.verify(&validator.public_key).is_err() {
             return;
         }
         let power = validator.voting_power;
-        self.add_vote(sv, power, out);
+        if past_cap {
+            self.add_vote_past_cap(sv, power, out);
+        } else {
+            self.add_vote(sv, power, out);
+        }
+    }
+
+    /// Whether a stored proposal re-proposes `hash` with a proof-of-lock
+    /// from `pol_round`. There are at most [`MAX_PROPOSALS_PER_ROUND`]
+    /// proposals per later round, which bounds the votes
+    /// [`VoteSet::add_past_cap`] keeps.
+    fn proof_of_lock_claimed(&self, pol_round: u32, hash: &B256) -> bool {
+        self.rounds.range(pol_round.saturating_add(1)..).any(|(_, rs)| {
+            rs.proposals
+                .iter()
+                .any(|sp| sp.hash == *hash && sp.proposal.pol_round == Some(pol_round))
+        })
     }
 
     fn add_vote(&mut self, sv: SignedVote, power: u64, out: &mut Vec<Output>) {
-        let (index, round, kind) = (sv.validator_index, sv.vote.round, sv.vote.kind);
+        let (round, kind) = (sv.vote.round, sv.vote.kind);
         let result = self.rounds.entry(round).or_default().votes_mut(kind).add(sv.clone(), power);
+        self.on_vote_added(sv, result, out);
+    }
+
+    fn add_vote_past_cap(&mut self, sv: SignedVote, power: u64, out: &mut Vec<Output>) {
+        let (round, kind) = (sv.vote.round, sv.vote.kind);
+        let result =
+            self.rounds.entry(round).or_default().votes_mut(kind).add_past_cap(sv.clone(), power);
+        self.on_vote_added(sv, result, out);
+    }
+
+    fn on_vote_added(&mut self, sv: SignedVote, result: AddVote, out: &mut Vec<Output>) {
+        let (index, round, kind) = (sv.validator_index, sv.vote.round, sv.vote.kind);
         if let AddVote::Conflict(first) = result {
             let evidence = Evidence::ConflictingVotes { first: *first, second: sv };
             self.record_evidence(index, round, kind as u8, evidence, out);
@@ -836,20 +900,80 @@ impl StateMachine {
         if cert.height != self.height
             || d.block.header.number != self.height
             || cert.block_hash != d.block.hash()
-            || !d.block.tx_root_matches()
         {
             return;
         }
         if d.block.header.parent_hash != self.parent_hash {
-            tracing::error!(height = self.height, "decision does not extend our head");
+            // Not authenticated yet: anyone can send this, so no loud log.
+            tracing::debug!(height = self.height, "decision does not extend our head");
             return;
         }
-        if let Err(e) = cert.verify(self.chain_id, &self.validators) {
-            tracing::debug!(height = self.height, error = %e, "invalid decision certificate");
+        // The certificate before the transactions, whose hash costs the whole
+        // block; and refuted cheaply (see `verify_certificate`).
+        if !self.verify_certificate(cert, out) {
+            tracing::debug!(height = self.height, "invalid decision certificate");
+            return;
+        }
+        if !d.block.tx_root_matches() {
             return;
         }
         tracing::info!(height = self.height, hash = %cert.block_hash, "committing from decision");
         self.decide(d, out);
+    }
+
+    /// [`CommitCertificate::verify`] against the current validators, made
+    /// cheap to refute because decisions are not deduplicated and anyone may
+    /// send them: the signers' power is checked before any signature, a
+    /// signature identical to a precommit we already verified is not checked
+    /// again, and each signature that does verify is kept as that
+    /// validator's precommit. Real precommits replayed next to a forged
+    /// signature thus cost one signature check, not one per signer.
+    fn verify_certificate(&mut self, cert: &CommitCertificate, out: &mut Vec<Output>) -> bool {
+        if cert.block_hash == B256::ZERO {
+            return false;
+        }
+        let mut last: Option<u32> = None;
+        let mut signed_power = 0u64;
+        for s in &cert.signatures {
+            if last.is_some_and(|l| s.validator_index <= l) {
+                return false; // not canonical: duplicates could fake a quorum
+            }
+            last = Some(s.validator_index);
+            let Some(validator) = self.validators.get(s.validator_index) else { return false };
+            signed_power = signed_power.saturating_add(validator.voting_power);
+        }
+        if signed_power < self.validators.quorum() {
+            return false;
+        }
+        let vote = cert.vote(self.chain_id);
+        let payload = vote.signing_payload();
+        for s in &cert.signatures {
+            let index = s.validator_index;
+            let precommits = self.rounds.get(&cert.round).map(|rs| &rs.precommits);
+            if precommits
+                .and_then(|p| p.signed(index, &cert.block_hash))
+                .is_some_and(|known| known.signature == s.signature)
+            {
+                continue; // verified when it arrived as a vote
+            }
+            let Some(validator) = self.validators.get(index) else { return false };
+            let power = validator.voting_power;
+            if validator.public_key.verify(Domain::ConsensusVote, &payload, &s.signature).is_err() {
+                return false;
+            }
+            // A genuine precommit, however it reached us.
+            if self.accepts_round_from(index, cert.round)
+                && precommits.is_none_or(|p| p.accepts(index, &cert.block_hash))
+            {
+                let signed = SignedVote {
+                    vote: vote.clone(),
+                    validator_index: index,
+                    signature: s.signature.clone(),
+                };
+                self.add_vote(signed, power, out);
+            }
+        }
+        true
     }
 
     fn on_timeout(&mut self, t: Timeout, out: &mut Vec<Output>) {
@@ -932,6 +1056,13 @@ impl StateMachine {
         out: &mut Vec<Output>,
     ) {
         if height != self.height || self.step != Step::Commit {
+            return;
+        }
+        if head.number < height {
+            // The application did not persist the block. Entering the height
+            // after `head` would start this height again with a clean slate
+            // and sign conflicting votes; wait instead (the driver halts).
+            tracing::error!(height, head = head.number, "application did not commit the block");
             return;
         }
         let Some(decision) = self.decided.take() else { return };
@@ -1344,6 +1475,12 @@ impl StateMachine {
     fn reply_with_decision(&mut self, from: PeerId, height: u64, out: &mut Vec<Output>) {
         // Height 0 is genesis: there is no decision to send.
         if height == 0 || self.replies.len() >= MAX_DECISION_REPLIES_PER_TICK {
+            return;
+        }
+        // Requests are unauthenticated and a reply can be a whole block: one
+        // peer must not use up everybody's budget.
+        let per_peer = self.replies.range((from, 0)..=(from, u64::MAX)).count();
+        if per_peer >= MAX_DECISION_REPLIES_PER_PEER {
             return;
         }
         if !self.replies.insert((from, height)) {

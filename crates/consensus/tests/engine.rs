@@ -9,15 +9,20 @@ mod common;
 
 use artex_consensus::{
     ConsensusConfig, ConsensusEngine, ConsensusHandle, ConsensusMessage, InboundError, LockState,
-    SignedVote, Timeouts, Wal, WalRecord,
+    Proposal, SignedVote, Timeouts, Wal, WalRecord,
 };
 use artex_crypto::Keypair;
-use artex_interfaces::{Network, NetworkError, PeerId, Topic};
-use artex_primitives::{B256, Bytes, Vote, VoteKind};
+use artex_interfaces::{
+    AppError, Application, Network, NetworkError, PeerId, ProposalContext, Topic,
+};
+use artex_primitives::{
+    B256, Block, Bytes, CommitCertificate, Header, ProposedBlock, ValidatorSet, Vote, VoteKind,
+};
 use common::{CHAIN, MockApp, validator_keys, validator_set};
 use std::collections::BTreeSet;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 fn fast_timeouts() -> Timeouts {
@@ -370,4 +375,263 @@ fn spawn_without_runtime_is_halted_not_panicking() {
     assert!(handle.status().halted.is_some());
     let vote = ConsensusMessage::from(dummy_vote(&cluster)).encode();
     assert_eq!(handle.on_message(peer_id(1), &vote), Err(InboundError::Stopped));
+}
+
+// ----------------------------------------------------------------------
+// Audit regressions
+// ----------------------------------------------------------------------
+
+/// Records everything an engine sends.
+#[derive(Default)]
+struct Capture {
+    sent: Mutex<Vec<Bytes>>,
+}
+
+impl Capture {
+    /// Votes signed by validator `index` at `(height, round, kind)`.
+    fn votes_of(&self, index: u32, height: u64, round: u32, kind: VoteKind) -> BTreeSet<B256> {
+        self.sent
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|p| match ConsensusMessage::decode(p) {
+                Ok(ConsensusMessage::Vote(v))
+                    if v.validator_index == index
+                        && (v.vote.height, v.vote.round, v.vote.kind) == (height, round, kind) =>
+                {
+                    Some(v.vote.block_hash)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+impl Network for Capture {
+    fn broadcast(&self, _topic: Topic, payload: Bytes) -> Result<(), NetworkError> {
+        self.sent.lock().unwrap().push(payload);
+        Ok(())
+    }
+    fn send(&self, _peer: PeerId, _topic: Topic, payload: Bytes) -> Result<(), NetworkError> {
+        self.sent.lock().unwrap().push(payload);
+        Ok(())
+    }
+    fn peers(&self) -> Vec<PeerId> {
+        Vec::new()
+    }
+    fn local_peer_id(&self) -> PeerId {
+        peer_id(0)
+    }
+}
+
+fn spawn_with(
+    cluster: &Cluster,
+    i: usize,
+    app: Arc<dyn Application>,
+    network: Arc<dyn Network>,
+    capacity: usize,
+) -> ConsensusHandle {
+    let mut config = ConsensusConfig::new(CHAIN, cluster.dirs[i].path());
+    config.timeouts = fast_timeouts();
+    config.inbound_capacity = capacity;
+    ConsensusEngine::spawn(config, cluster.keys[i].clone(), app, network)
+}
+
+fn unix_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64
+}
+
+/// A proposal for height 1, round 0 by its proposer, with the given time.
+fn timed_proposal(cluster: &Cluster, timestamp_ms: u64) -> Proposal {
+    let set = validator_set(&cluster.keys, &vec![1; cluster.keys.len()]);
+    let proposer = set.index_of(&set.proposer(1, 0).address()).unwrap() as usize;
+    let key = &cluster.keys[proposer];
+    let ctx = ProposalContext { height: 1, timestamp_ms, proposer: key.address() };
+    let block = cluster.apps[proposer].propose(ctx).unwrap().seal(key).unwrap();
+    Proposal::sign(CHAIN, 1, 0, None, block, key).unwrap()
+}
+
+/// A Byzantine proposer's block dated far in the future must get a nil
+/// prevote: once committed, every later block has to be even later (with
+/// `u64::MAX` no child can exist at all and the chain halts for good), and
+/// contracts see a wrong `block.timestamp`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn far_future_block_time_gets_a_nil_prevote() {
+    for (future, expect_accept) in [(u64::MAX, false), (unix_ms() + 3_600_000, false), (0, true)] {
+        let cluster = Cluster::new(4);
+        let timestamp_ms = if future == 0 { unix_ms() + 1_000 } else { future };
+        let proposal = timed_proposal(&cluster, timestamp_ms);
+        let hash = proposal.block.hash();
+        let capture = Arc::new(Capture::default());
+        let handle = spawn_with(&cluster, 0, cluster.apps[0].clone(), capture.clone(), 64);
+        handle.on_message(peer_id(1), &ConsensusMessage::from(proposal).encode()).unwrap();
+        let mut prevotes = BTreeSet::new();
+        for _ in 0..100 {
+            prevotes = capture.votes_of(0, 1, 0, VoteKind::Prevote);
+            if !prevotes.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let expected = if expect_accept { hash } else { B256::ZERO };
+        assert_eq!(prevotes, BTreeSet::from([expected]), "block time {timestamp_ms}");
+        handle.shutdown().await;
+    }
+}
+
+/// An application that reports success without persisting anything.
+struct ForgetfulApp(Arc<MockApp>);
+
+impl Application for ForgetfulApp {
+    fn head(&self) -> Result<Header, AppError> {
+        Application::head(self.0.as_ref())
+    }
+    fn validator_set(&self, height: u64) -> Result<ValidatorSet, AppError> {
+        self.0.validator_set(height)
+    }
+    fn propose(&self, ctx: ProposalContext) -> Result<ProposedBlock, AppError> {
+        self.0.propose(ctx)
+    }
+    fn verify(&self, block: &Block) -> Result<(), AppError> {
+        self.0.verify(block)
+    }
+    fn commit(&self, _block: &Block, _certificate: &CommitCertificate) -> Result<(), AppError> {
+        Ok(())
+    }
+}
+
+/// `app.commit` returning `Ok` while the head stays put must halt the
+/// engine before it clears its WAL; otherwise it restarts the height with
+/// a clean slate and signs a second, different proposal and votes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn commit_without_progress_halts_instead_of_double_signing() {
+    let cluster = Cluster::new(1);
+    let capture = Arc::new(Capture::default());
+    let app = Arc::new(ForgetfulApp(cluster.apps[0].clone()));
+    let handle = spawn_with(&cluster, 0, app, capture.clone(), 64);
+    let mut halted = None;
+    for _ in 0..200 {
+        halted = handle.status().halted;
+        if halted.is_some() || capture.votes_of(0, 1, 0, VoteKind::Prevote).len() > 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let prevotes = capture.votes_of(0, 1, 0, VoteKind::Prevote);
+    assert!(prevotes.len() <= 1, "double-signed prevotes at height 1 round 0: {prevotes:?}");
+    let reason = halted.expect("engine halts");
+    assert!(reason.contains("did not commit"), "{reason}");
+    handle.shutdown().await;
+}
+
+/// A vote of validator 0 at `height` with a signature that does not verify:
+/// each one costs the engine a full ML-DSA verification.
+fn forged_vote(height: u64) -> Vec<u8> {
+    let vote = Vote {
+        kind: VoteKind::Prevote,
+        chain_id: CHAIN,
+        height,
+        round: 0,
+        block_hash: B256::repeat_byte(0x77),
+    };
+    let v = SignedVote::sign(vote, 0, &Keypair::from_seed(&[0xee; 32])).unwrap();
+    ConsensusMessage::from(v).encode()
+}
+
+/// A peer that keeps the inbound queue full (here with forged votes, each
+/// costing a signature check) must not starve the timers: without them a
+/// node never starts the next height after the commit pause and never
+/// leaves a round.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inbound_flood_does_not_starve_timers() {
+    let cluster = Cluster::new(1);
+    let handle = cluster.spawn(0);
+    assert!(cluster.wait_for(&[0], 2, 30).await);
+    let stop = Arc::new(AtomicBool::new(false));
+    let payloads: Vec<Vec<u8>> = (0..1000).map(forged_vote).collect();
+    let flooder = {
+        let (handle, stop) = (handle.clone(), stop.clone());
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                let h = usize::try_from(handle.height()).unwrap().min(payloads.len() - 1);
+                let _ = handle.on_message(peer_id(9), &payloads[h]);
+            }
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let before = cluster.apps[0].height();
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let during = cluster.apps[0].height() - before;
+    stop.store(true, Ordering::Relaxed);
+    flooder.join().unwrap();
+    assert!(during >= 5, "only {during} blocks in 3 s under flood");
+    assert_eq!(handle.status().halted, None);
+    cluster.stop_all().await;
+}
+
+/// An application whose `head` blocks until released: the engine is stuck
+/// in startup, so nothing drains its inbound queue.
+struct GatedApp {
+    inner: Arc<MockApp>,
+    open: Mutex<bool>,
+    cv: Condvar,
+}
+
+impl GatedApp {
+    fn release(&self) {
+        *self.open.lock().unwrap() = true;
+        self.cv.notify_all();
+    }
+}
+
+impl Application for GatedApp {
+    fn head(&self) -> Result<Header, AppError> {
+        let mut open = self.open.lock().unwrap();
+        while !*open {
+            open = self.cv.wait(open).unwrap();
+        }
+        drop(open);
+        Application::head(self.inner.as_ref())
+    }
+    fn validator_set(&self, height: u64) -> Result<ValidatorSet, AppError> {
+        self.inner.validator_set(height)
+    }
+    fn propose(&self, ctx: ProposalContext) -> Result<ProposedBlock, AppError> {
+        self.inner.propose(ctx)
+    }
+    fn verify(&self, block: &Block) -> Result<(), AppError> {
+        self.inner.verify(block)
+    }
+    fn commit(&self, block: &Block, certificate: &CommitCertificate) -> Result<(), AppError> {
+        self.inner.commit(block, certificate)
+    }
+}
+
+/// The inbound queue is bounded in bytes, not only in messages: 4096 queued
+/// block-sized messages would hold ~45 GiB.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inbound_queue_is_bounded_in_bytes() {
+    let cluster = Cluster::new(4);
+    let app = Arc::new(GatedApp {
+        inner: cluster.apps[0].clone(),
+        open: Mutex::new(false),
+        cv: Condvar::new(),
+    });
+    let capture = Arc::new(Capture::default());
+    let handle = spawn_with(&cluster, 0, app.clone(), capture, 64);
+    // Proposals of ~4 MiB each (oversized extra data still decodes).
+    let mut proposal = timed_proposal(&cluster, unix_ms());
+    proposal.block.header.extra_data = Bytes::from(vec![1u8; 4 << 20]);
+    let big = ConsensusMessage::from(proposal).encode();
+    let accepted = (0..32).filter(|_| handle.on_message(peer_id(1), &big).is_ok()).count();
+    // Small messages still fit after the large ones were refused.
+    let vote = ConsensusMessage::from(dummy_vote(&cluster)).encode();
+    let small = handle.on_message(peer_id(2), &vote);
+    // Unblock the engine before asserting: the runtime waits for it.
+    app.release();
+    handle.shutdown().await;
+    let queued = accepted * big.len();
+    assert!(queued <= 32 << 20, "{accepted} messages ({} MiB) queued", queued >> 20);
+    assert!(accepted >= 1, "one block-sized message always fits");
+    assert_eq!(small, Ok(()));
 }
