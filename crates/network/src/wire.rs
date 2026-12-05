@@ -126,15 +126,24 @@ pub(crate) async fn read_len<R: AsyncRead + Unpin>(r: &mut R) -> Result<usize, W
 }
 
 /// Read exactly `len` body bytes, growing the buffer only as data arrives.
+///
+/// The buffer grows geometrically (amortised linear copying) but never past
+/// `len`, so its final allocation is exactly the frame: a received payload
+/// shares this allocation, and plain doubling would let a peer pin almost
+/// twice the memory it actually sent.
 pub(crate) async fn read_body<R: AsyncRead + Unpin>(
     r: &mut R,
     len: usize,
 ) -> Result<Vec<u8>, WireError> {
-    let mut buf = Vec::with_capacity(len.min(READ_CHUNK));
+    let mut buf = Vec::new();
     while buf.len() < len {
-        let chunk = (len.saturating_sub(buf.len())).min(READ_CHUNK);
         let start = buf.len();
-        buf.resize(start.saturating_add(chunk), 0);
+        let end = start.saturating_add(len.saturating_sub(start).min(READ_CHUNK));
+        if buf.capacity() < end {
+            let target = start.saturating_mul(2).max(end).min(len);
+            buf.reserve_exact(target.saturating_sub(start));
+        }
+        buf.resize(end, 0);
         let dst = buf.get_mut(start..).ok_or(WireError::Malformed("buffer"))?;
         r.read_exact(dst).await?;
     }
@@ -381,6 +390,23 @@ mod tests {
         assert!(max_payload_size(Topic::Sync) > MAX_BLOCK_SIZE_BYTES);
         assert!(MAX_FRAME_LEN > max_payload_size(Topic::Sync));
         assert!(u32::try_from(MAX_FRAME_LEN).is_ok());
+    }
+
+    /// A received payload keeps its whole allocation alive (`Bytes` shares
+    /// it), so the buffer must not be larger than the frame: unclamped
+    /// doubling would let a peer pin almost twice the memory it sent.
+    #[tokio::test]
+    async fn read_body_allocates_exactly_the_frame_length() {
+        for len in [1, READ_CHUNK + 1, 8 * 1024 * 1024 + 1] {
+            let (mut a, mut b) = tokio::io::duplex(1 << 20);
+            let writer =
+                tokio::spawn(async move { a.write_all(&vec![5u8; len]).await.map(|()| a) });
+            let body = read_body(&mut b, len).await.unwrap();
+            assert_eq!(body.len(), len);
+            assert_eq!(body.capacity(), len, "{len} byte body");
+            assert!(body.iter().all(|&x| x == 5));
+            writer.await.unwrap().unwrap();
+        }
     }
 
     #[tokio::test]

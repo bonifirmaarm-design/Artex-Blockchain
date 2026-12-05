@@ -4,6 +4,7 @@
 #![allow(clippy::arithmetic_side_effects)] // test arithmetic on small known values
 
 mod handshake;
+mod hardening;
 mod tcp;
 
 use crate::handshake::LocalIdentity;
