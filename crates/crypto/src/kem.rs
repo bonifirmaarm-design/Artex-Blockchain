@@ -68,9 +68,9 @@ pub struct KemKeypair {
 impl KemKeypair {
     /// Derive a key pair deterministically from a 96-byte seed.
     pub fn from_seed(seed: &[u8; KEM_SEED_LEN]) -> Self {
-        let mut mlkem_seed = Array::<u8, _>::default();
+        let mut mlkem_seed = Zeroizing::new(ml_kem::Seed::default());
         mlkem_seed.copy_from_slice(&seed[..MLKEM_SEED_LEN]);
-        let mlkem = DecapsulationKey768::from_seed(mlkem_seed);
+        let mlkem = DecapsulationKey768::from_seed(*mlkem_seed);
 
         let mut x_bytes = Zeroizing::new([0u8; X25519_LEN]);
         x_bytes.copy_from_slice(&seed[MLKEM_SEED_LEN..]);
@@ -110,7 +110,7 @@ impl KemKeypair {
         let (ct_m, ct_x) = ct.0.split_at(MLKEM_CT_LEN);
         let ct_m =
             Array::try_from(ct_m).map_err(|_| CryptoError::InvalidKey("ML-KEM ciphertext"))?;
-        let ss_m = self.mlkem.decapsulate(&ct_m);
+        let ss_m = Zeroizing::new(self.mlkem.decapsulate(&ct_m));
 
         let mut eph = [0u8; X25519_LEN];
         eph.copy_from_slice(ct_x);
@@ -155,6 +155,7 @@ impl KemPublicKey {
     pub fn encapsulate(&self) -> Result<(KemCiphertext, SharedSecret), CryptoError> {
         let ek = mlkem_ek(&self.0[..MLKEM_EK_LEN])?;
         let (ct_m, ss_m) = ek.encapsulate();
+        let ss_m = Zeroizing::new(ss_m);
 
         let mut pk_x = [0u8; X25519_LEN];
         pk_x.copy_from_slice(&self.0[MLKEM_EK_LEN..]);
@@ -284,6 +285,58 @@ mod tests {
         bytes[MLKEM_CT_LEN..].fill(0); // the identity point
         let bad = KemCiphertext::from_bytes(&bytes).unwrap();
         assert!(matches!(bob.decapsulate(&bad), Err(CryptoError::NonContributory)));
+    }
+
+    /// Every X25519 point that forces an all-zero shared secret (small order,
+    /// and their non-canonical encodings, with and without the ignored top
+    /// bit) must be refused on both sides of the exchange.
+    #[test]
+    fn rejects_every_low_order_x25519_point() {
+        let mut points: Vec<[u8; 32]> = Vec::new();
+        let mut p = [0u8; 32];
+        points.push(p); // 0
+        p[0] = 1;
+        points.push(p); // 1
+        points.push([
+            0xe0, 0xeb, 0x7a, 0x7c, 0x3b, 0x41, 0xb8, 0xae, 0x16, 0x56, 0xe3, 0xfa, 0xf1, 0x9f,
+            0xc4, 0x6a, 0xda, 0x09, 0x8d, 0xeb, 0x9c, 0x32, 0xb1, 0xfd, 0x86, 0x62, 0x05, 0x16,
+            0x5f, 0x49, 0xb8, 0x00,
+        ]);
+        points.push([
+            0x5f, 0x9c, 0x95, 0xbc, 0xa3, 0x50, 0x8c, 0x24, 0xb1, 0xd0, 0xb1, 0x55, 0x9c, 0x83,
+            0xef, 0x5b, 0x04, 0x44, 0x5c, 0xc4, 0x58, 0x1c, 0x8e, 0x86, 0xd8, 0x22, 0x4e, 0xdd,
+            0xd0, 0x9f, 0x11, 0x57,
+        ]);
+        for low in [0xec, 0xed, 0xee] {
+            // p - 1, p, p + 1
+            let mut q = [0xffu8; 32];
+            q[0] = low;
+            q[31] = 0x7f;
+            points.push(q);
+        }
+        let with_top_bit: Vec<[u8; 32]> = points
+            .iter()
+            .map(|p| {
+                let mut q = *p;
+                q[31] |= 0x80;
+                q
+            })
+            .collect();
+        points.extend(with_top_bit);
+
+        let bob = KemKeypair::from_seed(&seed(10));
+        let (ct, _) = bob.public_key().encapsulate().unwrap();
+        for point in &points {
+            let mut bytes = ct.as_bytes().to_vec();
+            bytes[MLKEM_CT_LEN..].copy_from_slice(point);
+            let bad = KemCiphertext::from_bytes(&bytes).unwrap();
+            assert!(matches!(bob.decapsulate(&bad), Err(CryptoError::NonContributory)));
+
+            let mut pk = bob.public_key().as_bytes().to_vec();
+            pk[MLKEM_EK_LEN..].copy_from_slice(point);
+            let pk = KemPublicKey::from_bytes(&pk).unwrap();
+            assert!(matches!(pk.encapsulate(), Err(CryptoError::NonContributory)));
+        }
     }
 
     #[test]

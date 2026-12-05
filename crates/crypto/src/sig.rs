@@ -64,7 +64,9 @@ pub struct Keypair {
 impl Keypair {
     /// Derive a key pair deterministically from a 32-byte seed.
     pub fn from_seed(seed: &Seed) -> Self {
-        let signing = ExpandedSigningKey::<MlDsa65>::from_seed(&(*seed).into());
+        // The library takes its own seed type; keep that copy zeroized too.
+        let xi: Zeroizing<ml_dsa::Seed> = Zeroizing::new((*seed).into());
+        let signing = ExpandedSigningKey::<MlDsa65>::from_seed(&xi);
         let public = PublicKey(Box::new(signing.verifying_key().to_bytes().into()));
         Self { seed: Zeroizing::new(*seed), signing, public }
     }
@@ -361,6 +363,83 @@ mod tests {
         kp(5).public_key().encode(&mut buf);
         buf.truncate(buf.len() - 1);
         assert!(PublicKey::decode(&mut buf.as_slice()).is_err());
+    }
+
+    /// ML-DSA-65 signature layout: `c_tilde (48) || z (3200) || hint (55 + 6)`.
+    const HINT_START: usize = SIGNATURE_LEN - (55 + 6);
+    const OMEGA: usize = 55;
+
+    #[test]
+    fn malformed_signatures_and_keys_are_rejected_without_panicking() {
+        let k = kp(1);
+        let pk = k.public_key();
+        let good = k.sign(Domain::Transaction, b"m").unwrap();
+        let mut cases: Vec<Vec<u8>> = vec![
+            vec![0x00; SIGNATURE_LEN],
+            vec![0xff; SIGNATURE_LEN],
+            (0..SIGNATURE_LEN).map(|i| (i * 31 + 7) as u8).collect(),
+        ];
+        let hint = |f: &dyn Fn(&mut [u8])| {
+            let mut b = good.as_bytes().to_vec();
+            f(&mut b[HINT_START..]);
+            b
+        };
+        // Cut points must be monotonic and at most omega.
+        cases.push(hint(&|h| h[OMEGA] = 0xff));
+        cases.push(hint(&|h| h[OMEGA + 5] = (OMEGA + 1) as u8));
+        cases.push(hint(&|h| {
+            h[OMEGA] = 3;
+            h[OMEGA + 1] = 2;
+        }));
+        // Indices within one polynomial must be strictly increasing.
+        cases.push(hint(&|h| {
+            h[..OMEGA + 6].fill(0);
+            h[0] = 5;
+            h[1] = 5;
+            h[OMEGA..].fill(2);
+        }));
+        // Unused index slots must be zero.
+        cases.push(hint(&|h| {
+            h[..OMEGA + 6].fill(0);
+            h[OMEGA - 1] = 1;
+        }));
+        // z coefficients out of range (encoded 0 means z = gamma1).
+        cases.push({
+            let mut b = good.as_bytes().to_vec();
+            b[48..48 + 3200].fill(0);
+            b
+        });
+        for bytes in &cases {
+            let sig = Signature::from_bytes(bytes).unwrap();
+            assert!(pk.verify(Domain::Transaction, b"m", &sig).is_err());
+        }
+        // Arbitrary 1952-byte strings are accepted as keys but never verify
+        // somebody else's signature.
+        for fill in [0x00u8, 0xff, 0x5a] {
+            let junk = PublicKey::from_bytes(&[fill; PUBLIC_KEY_LEN]).unwrap();
+            assert!(junk.verify(Domain::Transaction, b"m", &good).is_err());
+        }
+    }
+
+    /// A third party must not be able to produce a second valid encoding of
+    /// a signature (the transaction hash covers the signature bytes).
+    #[test]
+    fn no_single_bit_flip_yields_a_valid_signature() {
+        let k = kp(2);
+        let pk = k.public_key();
+        let sig = k.sign(Domain::ConsensusVote, b"vote").unwrap();
+        let positions = (0..HINT_START).step_by(37).chain(HINT_START..SIGNATURE_LEN);
+        for pos in positions {
+            for bit in 0..8 {
+                let mut bytes = sig.as_bytes().to_vec();
+                bytes[pos] ^= 1 << bit;
+                let bad = Signature::from_bytes(&bytes).unwrap();
+                assert!(
+                    pk.verify(Domain::ConsensusVote, b"vote", &bad).is_err(),
+                    "byte {pos} bit {bit}"
+                );
+            }
+        }
     }
 
     #[test]

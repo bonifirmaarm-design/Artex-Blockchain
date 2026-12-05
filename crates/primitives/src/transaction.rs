@@ -354,4 +354,96 @@ mod tests {
         let stx = sample(Address::ZERO).sign(&key(4), false).unwrap();
         assert_ne!(stx.hash(), stx.tx.signing_hash());
     }
+
+    /// Byte mutations applied at `pos` to probe the decoder.
+    fn mutations(bytes: &[u8], pos: usize) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        for x in [0x01u8, 0x80, 0xff] {
+            let mut b = bytes.to_vec();
+            b[pos] ^= x;
+            out.push(b);
+        }
+        for v in [0x00u8, 0x7f, 0x80, 0x81, 0xb7, 0xb8, 0xbf, 0xc0, 0xf7, 0xf8, 0xff] {
+            let mut b = bytes.to_vec();
+            b[pos] = v;
+            out.push(b);
+        }
+        for v in [0x00u8, 0x80] {
+            let mut b = bytes.to_vec();
+            b.insert(pos, v);
+            out.push(b);
+        }
+        let mut b = bytes.to_vec();
+        b.remove(pos);
+        out.push(b);
+        out
+    }
+
+    /// Hostile bytes around every framing header of a valid envelope: each
+    /// mutation either fails to decode or decodes to a transaction whose
+    /// canonical encoding is exactly the input, so no transaction has two
+    /// accepted encodings (and therefore two hashes).
+    #[test]
+    fn mutated_envelopes_never_decode_non_canonically() {
+        let k = key(4);
+        for attach in [false, true] {
+            let stx = sample(Address::repeat_byte(3)).sign(&k, attach).unwrap();
+            let good = stx.encode_bytes();
+            let key_off = 1
+                + alloy_rlp::length_of_length(stx.body_payload_len())
+                + stx.tx.length()
+                + stx.from.length();
+            let sig_off = key_off + MaybeKey(stx.public_key.as_ref()).length();
+            let positions = (0..key_off + 4)
+                .chain(sig_off.saturating_sub(2)..sig_off + 4)
+                .chain(good.len() - 3..good.len());
+            for pos in positions {
+                for bytes in mutations(&good, pos) {
+                    if let Ok(decoded) = SignedTransaction::decode_bytes(&bytes) {
+                        assert_eq!(decoded.encode_bytes(), bytes, "pos {pos}");
+                    }
+                    let nested = crate::rlp_encode(bytes.as_slice());
+                    if let Ok(decoded) = crate::rlp_decode_exact::<SignedTransaction>(&nested) {
+                        assert_eq!(crate::rlp_encode(&decoded), nested, "nested pos {pos}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn huge_length_prefixes_are_rejected() {
+        for bytes in [
+            vec![PQ_TX_TYPE, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff],
+            vec![PQ_TX_TYPE, 0xfb, 0x7f, 0xff, 0xff, 0xff],
+            vec![PQ_TX_TYPE, 0xf8, 0x38],
+        ] {
+            assert!(SignedTransaction::decode_bytes(&bytes).is_err());
+        }
+        let nested = [0xbf, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, PQ_TX_TYPE];
+        assert!(crate::rlp_decode_exact::<SignedTransaction>(&nested).is_err());
+    }
+
+    /// PoC for a known issue that cannot be fixed in this crate without a
+    /// hard fork: the signature covers `0x50 || rlp(tx)` only, not whether a
+    /// public key is attached. Anyone who knows the sender's key (it is public
+    /// once registered) can attach it to a later transaction: the signature
+    /// still verifies, the transaction hash changes (the mutated copy wins the
+    /// mempool race against the original, which becomes "replacement
+    /// underpriced"), and execution charges the sender the key-registration
+    /// gas (`PUBLIC_KEY_REGISTRATION`, 31 232 gas) again, part of which goes
+    /// to the proposer as tip. See the audit report for the protocol fix.
+    #[test]
+    #[ignore = "known issue: the signature does not commit to the attached public key"]
+    fn third_party_cannot_attach_a_key_to_a_signed_transaction() {
+        let alice = key(1);
+        let original = sample(Address::ZERO).sign(&alice, false).unwrap();
+        let mut mutated = original.clone();
+        mutated.public_key = Some(alice.public_key());
+        assert_ne!(mutated.hash(), original.hash());
+        assert!(
+            mutated.verify_with(mutated.public_key.as_ref().unwrap()).is_err(),
+            "a third party re-encoded the transaction under a new hash and it still verifies"
+        );
+    }
 }
