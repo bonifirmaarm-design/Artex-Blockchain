@@ -2,8 +2,8 @@
 
 use artex_crypto::PublicKey;
 use artex_primitives::{
-    Address, B256, Block, BlockHash, BlockNumber, Bytes, CommitCertificate, Header, Receipt,
-    SignedTransaction, TxHash, U256,
+    Address, B256, Block, BlockHash, BlockNumber, Bytes, CommitCertificate, Header,
+    KECCAK256_EMPTY, Receipt, SignedTransaction, TxHash, U256,
 };
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -31,10 +31,21 @@ pub enum StorageError {
     /// The store has no genesis yet.
     #[error("storage not initialised with a genesis block")]
     Uninitialised,
+    /// The header's state root differs from the root of the resulting state.
+    #[error("state root mismatch: header {expected}, computed {computed}")]
+    StateRootMismatch {
+        /// Root claimed by the header.
+        expected: B256,
+        /// Root of the state after applying the changes.
+        computed: B256,
+    },
+    /// The data handed to storage is inconsistent (a bug in the caller).
+    #[error("invalid data: {0}")]
+    InvalidData(String),
 }
 
 /// Account fields visible to the EVM.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccountInfo {
     /// Number of transactions sent (or contracts created, for contracts).
     pub nonce: u64,
@@ -42,6 +53,13 @@ pub struct AccountInfo {
     pub balance: U256,
     /// Keccak-256 of the contract code; `keccak256([])` for plain accounts.
     pub code_hash: B256,
+}
+
+impl Default for AccountInfo {
+    /// An empty account: no nonce, no balance, no code.
+    fn default() -> Self {
+        Self { nonce: 0, balance: U256::ZERO, code_hash: KECCAK256_EMPTY }
+    }
 }
 
 /// Read-only view of the world state at one block.
@@ -71,11 +89,17 @@ pub enum AccountChange {
     Updated {
         /// New account fields.
         info: AccountInfo,
+        /// Discard all previously stored slots before applying `storage`
+        /// (a contract re-created at the same address).
+        wipe_storage: bool,
         /// Changed storage slots (a zero value deletes the slot).
         storage: BTreeMap<U256, U256>,
         /// Newly deployed code, if any.
         code: Option<Bytes>,
-        /// Public key registered in this block, if any.
+        /// Public key registered in this block, if any. Storage records it
+        /// and commits to it through the key registry
+        /// ([`artex_primitives::KEY_REGISTRY_ADDRESS`]); execution must not
+        /// write registry slots itself.
         public_key: Option<PublicKey>,
     },
     /// The account was deleted (e.g. emptied, EIP-161).

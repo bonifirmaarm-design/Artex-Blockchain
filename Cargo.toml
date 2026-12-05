@@ -30,6 +30,7 @@ artex-interfaces = { path = "crates/interfaces" }
 # Ethereum-compatible primitives and encoding
 alloy-primitives = { version = "1.7", features = ["rlp"] }
 alloy-rlp = { version = "0.3", features = ["derive"] }
+alloy-trie = { version = "0.9", features = ["ethereum"] }
 
 # Post-quantum and classical cryptography (audited-community RustCrypto / dalek crates)
 ml-dsa = { version = "0.1.2", features = ["zeroize"] }
@@ -39,10 +40,14 @@ sha3 = "0.10"
 getrandom = "0.3"
 zeroize = "1"
 
+# Storage
+redb = "2.6"
+
 # General
 thiserror = "2"
 hex = "0.4"
 clap = { version = "4", features = ["derive"] }
+tempfile = "3"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

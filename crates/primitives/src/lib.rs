@@ -9,9 +9,12 @@ mod consensus;
 mod genesis;
 mod merkle;
 mod receipt;
+mod system;
 mod transaction;
 
-pub use alloy_primitives::{Address, B256, Bloom, Bytes, Log, LogData, TxKind, U256};
+pub use alloy_primitives::{
+    Address, B256, Bloom, Bytes, KECCAK256_EMPTY, Log, LogData, TxKind, U256,
+};
 pub use block::{Block, Header, ProposedBlock, tx_root};
 pub use consensus::{
     CertificateError, CommitCertificate, CommitSignature, Validator, ValidatorSet,
@@ -20,6 +23,7 @@ pub use consensus::{
 pub use genesis::{Genesis, GenesisAccount, GenesisError};
 pub use merkle::merkle_root;
 pub use receipt::{Receipt, receipts_root};
+pub use system::{KEY_REGISTRY_ADDRESS, key_commitment, key_registry_slot};
 pub use transaction::{PQ_TX_TYPE, SignedTransaction, Transaction, TxError};
 
 /// Hash of a transaction.

@@ -51,7 +51,7 @@ fn print_info() {
         ("crypto", "ready"),
         ("primitives", "ready"),
         ("interfaces", "ready"),
-        ("storage", "stage 2 — not started"),
+        ("storage", "ready"),
         ("execution", "stage 2 — not started"),
         ("txpool", "stage 3 — not started"),
         ("network", "stage 4 — not started"),

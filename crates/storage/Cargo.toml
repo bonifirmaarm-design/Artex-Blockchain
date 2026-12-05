@@ -1,6 +1,6 @@
 [package]
 name = "artex-storage"
-description = "Persistent storage for Artex: MDBX database and Merkle-Patricia state trie"
+description = "Persistent storage for Artex: redb database and Ethereum-compatible Merkle-Patricia state root"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,8 +8,16 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+artex-crypto.workspace = true
 artex-primitives.workspace = true
 artex-interfaces.workspace = true
+alloy-primitives.workspace = true
+alloy-rlp.workspace = true
+alloy-trie.workspace = true
+redb.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [lints]
 workspace = true
