@@ -5,6 +5,7 @@
 #![allow(clippy::arithmetic_side_effects)] // test arithmetic on small known values
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test helpers outside #[test]
 
+#[allow(dead_code)] // shared with tests/hardening.rs
 mod support;
 
 use alloy_primitives::{Address, B256, TxKind, U256, keccak256};
