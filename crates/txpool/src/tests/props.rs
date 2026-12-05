@@ -133,7 +133,23 @@ proptest! {
         for op in ops {
             match op {
                 Op::Insert(s) => {
-                    let _ = env.pool.insert(build(&s));
+                    let tx = build(&s);
+                    let others_pending: Vec<_> = (0..SENDERS)
+                        .map(sender)
+                        .filter(|a| *a != tx.from)
+                        .flat_map(|a| env.pool.content_of(&a).pending)
+                        .map(|t| t.hash())
+                        .collect();
+                    if env.pool.insert(tx.clone()).is_ok()
+                        && env.pool.content_of(&tx.from).queued.contains(&tx)
+                    {
+                        for h in &others_pending {
+                            prop_assert!(
+                                env.pool.get(h).is_some(),
+                                "a queued newcomer evicted a pending transaction"
+                            );
+                        }
+                    }
                 }
                 Op::Commit { count, base_fee_gwei } => {
                     let base_fee = base_fee_gwei * GWEI as u64;

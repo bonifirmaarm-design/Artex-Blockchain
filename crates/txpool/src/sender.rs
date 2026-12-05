@@ -35,6 +35,25 @@ impl SenderQueue {
         self.txs.len().saturating_sub(self.pending_len())
     }
 
+    /// Whether the transaction with nonce `nonce` (one of [`Self::txs`]) is
+    /// pending: every nonce from the account nonce up to it is present.
+    pub(crate) fn is_pending(&self, nonce: u64) -> bool {
+        let run = u64::try_from(self.pending_len()).unwrap_or(u64::MAX);
+        nonce >= self.nonce && nonce.saturating_sub(self.nonce) < run
+    }
+
+    /// Whether the transaction with the highest nonce is pending, i.e. the
+    /// queue has no gap. Constant time: nonces are distinct, so they fill
+    /// `first..=last` exactly when there are `last - first + 1` of them.
+    pub(crate) fn tail_is_pending(&self) -> bool {
+        let (Some(&first), Some(&last)) = (self.txs.keys().next(), self.txs.keys().next_back())
+        else {
+            return true;
+        };
+        let span = last.checked_sub(first).and_then(|d| d.checked_add(1));
+        first == self.nonce && span == u64::try_from(self.txs.len()).ok()
+    }
+
     /// The key attached by a pooled transaction with a nonce below `nonce`:
     /// the sender's key registration that has not reached the chain yet.
     pub(crate) fn key_before(&self, nonce: u64) -> Option<&PublicKey> {
@@ -62,7 +81,46 @@ pub(crate) fn contiguous_from(start: u64, nonces: impl IntoIterator<Item = u64>)
 
 #[cfg(test)]
 mod tests {
-    use super::contiguous_from;
+    use super::{SenderQueue, contiguous_from};
+    use crate::tx::PooledTx;
+    use artex_crypto::{SIGNATURE_LEN, Signature};
+    use artex_primitives::{Address, B256, SignedTransaction, Transaction, TxKind, U256};
+
+    fn queue(account_nonce: u64, nonces: &[u64]) -> SenderQueue {
+        let mut q = SenderQueue::new(account_nonce, U256::ZERO);
+        for &nonce in nonces {
+            let tx = SignedTransaction {
+                tx: Transaction {
+                    chain_id: 1,
+                    nonce,
+                    max_priority_fee_per_gas: 0,
+                    max_fee_per_gas: 0,
+                    gas_limit: 0,
+                    to: TxKind::Create,
+                    value: U256::ZERO,
+                    input: Default::default(),
+                },
+                from: Address::ZERO,
+                public_key: None,
+                signature: Signature::from_bytes(&[0; SIGNATURE_LEN]).unwrap(),
+            };
+            q.txs.insert(nonce, PooledTx::new(tx, B256::ZERO, U256::ZERO));
+        }
+        q
+    }
+
+    #[test]
+    fn pending_classification() {
+        let q = queue(5, &[5, 6, 8, 9]);
+        assert!(q.is_pending(5) && q.is_pending(6));
+        assert!(!q.is_pending(8) && !q.is_pending(9));
+        assert!(!q.tail_is_pending());
+        assert!(queue(5, &[5, 6, 7]).tail_is_pending());
+        assert!(!queue(5, &[6, 7]).tail_is_pending(), "gap at the account nonce");
+        assert!(queue(5, &[]).tail_is_pending());
+        let top = queue(u64::MAX - 1, &[u64::MAX - 1, u64::MAX]);
+        assert!(top.tail_is_pending() && top.is_pending(u64::MAX));
+    }
 
     #[test]
     fn contiguous_runs() {

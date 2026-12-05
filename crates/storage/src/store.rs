@@ -16,7 +16,7 @@ use artex_interfaces::{
 };
 use artex_primitives::{
     Block, BlockHash, BlockNumber, CommitCertificate, Genesis, Header, KEY_REGISTRY_ADDRESS,
-    Receipt, SignedTransaction, TxHash, rlp_encode,
+    Receipt, SignedTransaction, TxHash, merkle_root, receipts_root, rlp_encode,
 };
 use redb::{Database, ReadTransaction, ReadableTable, WriteTransaction};
 use std::collections::BTreeMap;
@@ -130,7 +130,7 @@ impl Store {
             transactions: vec![],
         };
         let wtxn = self.db.begin_write().map_err(db_err)?;
-        write_block(&wtxn, &genesis_block, None, &[])?;
+        write_block(&wtxn, &genesis_block, &[], None, &[])?;
         write_state(&wtxn, &changes, &BTreeMap::new())?;
         wtxn.open_table(META).map_err(db)?.insert(META_HEAD, 0).map_err(db)?;
         wtxn.commit().map_err(db)?;
@@ -200,9 +200,12 @@ fn read_location(txn: &ReadTransaction, hash: &TxHash) -> Result<Option<TxLocati
     .map(Some)
 }
 
+/// Write a block and index its transactions; `tx_hashes` are the hashes of
+/// `block.transactions`, in order.
 fn write_block(
     txn: &WriteTransaction,
     block: &Block,
+    tx_hashes: &[TxHash],
     certificate: Option<&CommitCertificate>,
     receipts: &[Receipt],
 ) -> Result<(), StorageError> {
@@ -225,9 +228,15 @@ fn write_block(
         .insert(n, rlp_encode(&receipts.to_vec()).as_slice())
         .map_err(db)?;
     let mut index = txn.open_table(TX_INDEX).map_err(db)?;
-    for (i, tx) in block.transactions.iter().enumerate() {
+    for (i, hash) in tx_hashes.iter().enumerate() {
         let i = u32::try_from(i).map_err(|_| StorageError::InvalidData("too many txs".into()))?;
-        index.insert(tx.hash().as_slice(), encode_location(n, i).as_slice()).map_err(db)?;
+        // A hash already indexed (earlier block, or earlier in this one) is
+        // a replay; overwriting would orphan the first inclusion.
+        if index.insert(hash.as_slice(), encode_location(n, i).as_slice()).map_err(db)?.is_some() {
+            return Err(StorageError::InvalidData(format!(
+                "transaction {hash} is already in the chain"
+            )));
+        }
     }
     Ok(())
 }
@@ -420,6 +429,16 @@ impl StateStore for Store {
                 block.transactions.len()
             )));
         }
+        // The block hash (and so the certificate) covers only the header:
+        // the body and the receipts must be the ones it commits to.
+        let tx_hashes: Vec<TxHash> =
+            block.transactions.iter().map(SignedTransaction::hash).collect();
+        if merkle_root(&tx_hashes) != block.header.tx_root {
+            return Err(StorageError::InvalidData("transactions do not match tx_root".into()));
+        }
+        if receipts_root(receipts) != block.header.receipts_root {
+            return Err(StorageError::InvalidData("receipts do not match receipts_root".into()));
+        }
 
         let eff = root::effective_changes(&rtxn, changes)?;
         let RootOutcome { root, storage_roots } = root::compute(&rtxn, &eff)?;
@@ -431,8 +450,9 @@ impl StateStore for Store {
         }
         drop(rtxn);
 
+        // Any error below drops `wtxn` uncommitted: redb rolls it back.
         let wtxn = self.db.begin_write().map_err(db_err)?;
-        write_block(&wtxn, block, Some(certificate), receipts)?;
+        write_block(&wtxn, block, &tx_hashes, Some(certificate), receipts)?;
         write_state(&wtxn, &eff, &storage_roots)?;
         wtxn.open_table(META).map_err(db)?.insert(META_HEAD, number).map_err(db)?;
         wtxn.commit().map_err(db)

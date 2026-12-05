@@ -251,3 +251,82 @@ fn spam_from_one_sender_does_not_crowd_out_others() {
     let picked = env.pool.select(BASE_FEE, u64::MAX, usize::MAX);
     assert_eq!(picked.len(), 10);
 }
+
+// ------------------------------------------------- queued (gapped) spam
+
+/// Fill `env`'s pool with gapped transactions: nonces `1..=16` of each
+/// attacker, whose nonce 0 never arrives. They can never execute, so the
+/// attacker never pays for them, however high their declared fees.
+fn flood_with_queued(env: &Env, attackers: std::ops::RangeInclusive<u8>, tip_gwei: u128) {
+    for a in attackers {
+        for n in 1..=16 {
+            admit(env, unsigned(addr(a), body(n, tip_gwei)));
+        }
+    }
+}
+
+#[test]
+fn queued_spam_cannot_lock_pending_transactions_out_of_a_full_pool() {
+    // PoC: two attackers fill the whole pool with never-executable
+    // transactions declaring a huge tip. Before the fix, every honest
+    // transaction paying less was refused with `Full`, for free.
+    let env = small_pool(32);
+    flood_with_queued(&env, 0xa1..=0xa2, 500);
+    assert_eq!((env.pool.len(), env.pool.queued_count()), (32, 32));
+
+    let honest = admit(&env, unsigned(addr(1), body(0, 2)));
+    assert_eq!(env.pool.len(), 32);
+    assert_eq!(env.pool.queued_count(), 31, "a queued transaction made room");
+    let picked = env.pool.select(BASE_FEE, u64::MAX, usize::MAX);
+    assert_eq!(picked.iter().map(|t| t.hash()).collect::<Vec<_>>(), vec![honest]);
+    // The victim was an attacker's highest nonce: no gap was created.
+    let victim = env.pool.content_of(&addr(0xa2));
+    assert_eq!(victim.queued.len(), 15);
+    assert!(victim.queued.iter().all(|t| t.tx.nonce <= 15));
+}
+
+#[test]
+fn queued_transactions_never_evict_pending_ones() {
+    // PoC: honest pending transactions fill the pool; gapped transactions
+    // declaring a far higher tip used to evict them.
+    let env = small_pool(4);
+    for i in 1..=4 {
+        admit(&env, unsigned(addr(i), body(0, 1)));
+    }
+    assert_eq!(env.pool.insert(unsigned(addr(0xa1), body(1, 500))), Err(PoolError::Full));
+    assert_eq!(env.pool.pending_count(), 4);
+
+    // Among queued transactions the usual fee rule still applies.
+    let env = small_pool(2);
+    admit(&env, unsigned(addr(0xa1), body(1, 5)));
+    admit(&env, unsigned(addr(0xa2), body(1, 5)));
+    assert_eq!(env.pool.insert(unsigned(addr(0xa3), body(1, 5))), Err(PoolError::Full));
+    admit(&env, unsigned(addr(0xa3), body(1, 6)));
+    assert_eq!(env.pool.queued_count(), 2);
+}
+
+#[test]
+fn pending_newcomer_evicts_queued_before_cheaper_pending() {
+    let env = small_pool(3);
+    admit(&env, unsigned(addr(1), body(0, 1))); // pending, cheapest
+    admit(&env, unsigned(addr(2), body(0, 3))); // pending
+    admit(&env, unsigned(addr(0xa1), body(1, 50))); // queued, priciest
+    admit(&env, unsigned(addr(3), body(0, 2)));
+    assert_eq!(env.pool.queued_count(), 0);
+    assert_eq!(env.pool.pending_count(), 3);
+    assert!(env.pool.content_of(&addr(0xa1)).queued.is_empty());
+}
+
+#[test]
+fn filling_a_gap_counts_as_pending_for_eviction() {
+    // The newcomer closes its sender's gap, so it is executable and may
+    // evict another sender's queued transaction.
+    let env = small_pool(3);
+    let s = addr(1);
+    admit(&env, unsigned(s, body(1, 1)));
+    admit(&env, unsigned(addr(0xa1), body(1, 50)));
+    admit(&env, unsigned(addr(0xa2), body(1, 50)));
+    admit(&env, unsigned(s, body(0, 1)));
+    assert_eq!(Env::ids(&env.pool.content_of(&s).pending), vec![(s, 0), (s, 1)]);
+    assert_eq!(env.pool.queued_count(), 1);
+}
