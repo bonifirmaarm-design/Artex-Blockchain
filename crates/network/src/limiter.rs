@@ -47,6 +47,24 @@ impl TokenBucket {
         let wait_us = debt.saturating_add(self.rate.saturating_sub(1)).checked_div(self.rate);
         Duration::from_micros(wait_us.and_then(|w| u64::try_from(w).ok()).unwrap_or(u64::MAX))
     }
+
+    /// Take `cost` tokens only if all of them are available (no debt).
+    pub(crate) fn try_acquire(&mut self, cost: u64, now: Instant) -> bool {
+        self.refill(now);
+        let cost = i128::from(cost).saturating_mul(SCALE);
+        if self.tokens < cost {
+            return false;
+        }
+        self.tokens = self.tokens.saturating_sub(cost);
+        true
+    }
+
+    /// Whether the bucket has refilled completely, i.e. is indistinguishable
+    /// from a new one.
+    pub(crate) fn is_full(&mut self, now: Instant) -> bool {
+        self.refill(now);
+        self.tokens >= self.capacity
+    }
 }
 
 /// Message and byte budgets of one peer.
@@ -144,5 +162,22 @@ mod tests {
         b.acquire(u64::MAX, now + Duration::from_secs(1 << 40));
         let mut b = TokenBucket::new(0, 0, now);
         assert!(b.acquire(u64::MAX, now) > Duration::ZERO);
+        let mut b = TokenBucket::new(u64::MAX, u64::MAX, now);
+        assert!(b.try_acquire(u64::MAX, now + Duration::from_secs(1 << 40)));
+        assert!(!b.is_full(now));
+    }
+
+    #[test]
+    fn try_acquire_never_goes_into_debt() {
+        let t0 = Instant::now();
+        let mut b = TokenBucket::new(10, 2, t0);
+        assert!(b.is_full(t0));
+        assert!(b.try_acquire(1, t0) && b.try_acquire(1, t0));
+        assert!(!b.is_full(t0));
+        assert!(!b.try_acquire(1, t0));
+        assert!(!b.try_acquire(3, t0 + Duration::from_secs(10)), "more than the capacity");
+        // A refusal took nothing: one token is back after 100 ms.
+        assert!(b.try_acquire(1, t0 + Duration::from_millis(100)));
+        assert!(b.is_full(t0 + Duration::from_secs(1)));
     }
 }

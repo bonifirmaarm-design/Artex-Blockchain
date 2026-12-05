@@ -1,9 +1,11 @@
-//! Bounded per-peer outbound queue with topic priorities.
+//! Bounded per-peer outbound queues with topic priorities, and the global
+//! outbound byte budget they share.
 
 use artex_interfaces::Topic;
 use artex_primitives::Bytes;
 use std::collections::VecDeque;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use tokio::sync::Notify;
 
 /// Why a message could not be queued.
@@ -15,6 +17,51 @@ pub(crate) enum PushError {
     Closed,
 }
 
+/// Payload bytes queued for all peers together.
+///
+/// A message holds a [`Charge`] from the moment it is accepted until the
+/// last queue holding it hands it to its writer or is closed. A broadcast
+/// payload is one shared allocation, so it is charged once however many
+/// peers it is queued for.
+#[derive(Debug)]
+pub(crate) struct Budget {
+    used: AtomicUsize,
+    limit: usize,
+}
+
+impl Budget {
+    pub(crate) fn new(limit: usize) -> Arc<Self> {
+        Arc::new(Self { used: AtomicUsize::new(0), limit })
+    }
+
+    /// Reserve `bytes`; `None` if that would exceed the limit.
+    pub(crate) fn try_charge(self: &Arc<Self>, bytes: usize) -> Option<Arc<Charge>> {
+        let fits = |used: usize| used.checked_add(bytes).filter(|n| *n <= self.limit);
+        self.used.fetch_update(Ordering::AcqRel, Ordering::Acquire, fits).ok()?;
+        Some(Arc::new(Charge { budget: self.clone(), bytes }))
+    }
+
+    /// Bytes currently reserved.
+    #[cfg(test)]
+    pub(crate) fn used(&self) -> usize {
+        self.used.load(Ordering::Acquire)
+    }
+}
+
+/// A reservation in the [`Budget`], released when dropped.
+#[derive(Debug)]
+pub(crate) struct Charge {
+    budget: Arc<Budget>,
+    bytes: usize,
+}
+
+impl Drop for Charge {
+    fn drop(&mut self) {
+        // Cannot underflow: exactly these bytes were added by `try_charge`.
+        self.budget.used.fetch_sub(self.bytes, Ordering::AcqRel);
+    }
+}
+
 /// Index into the priority array: lower is served first.
 fn priority(topic: Topic) -> usize {
     match topic {
@@ -24,9 +71,16 @@ fn priority(topic: Topic) -> usize {
     }
 }
 
+struct Entry {
+    topic: Topic,
+    payload: Bytes,
+    /// Released when the writer takes the message (or the queue closes).
+    _charge: Arc<Charge>,
+}
+
 #[derive(Default)]
 struct State {
-    queues: [VecDeque<(Topic, Bytes)>; 3],
+    queues: [VecDeque<Entry>; 3],
     bytes: usize,
     messages: usize,
     closed: bool,
@@ -57,8 +111,14 @@ impl OutboundQueue {
         self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Queue a message.
-    pub(crate) fn push(&self, topic: Topic, payload: Bytes) -> Result<(), PushError> {
+    /// Queue a message, holding `charge` (its share of the global budget)
+    /// until the writer takes it.
+    pub(crate) fn push(
+        &self,
+        topic: Topic,
+        payload: Bytes,
+        charge: Arc<Charge>,
+    ) -> Result<(), PushError> {
         let mut st = self.lock();
         if st.closed {
             return Err(PushError::Closed);
@@ -70,7 +130,7 @@ impl OutboundQueue {
         st.bytes = bytes;
         st.messages = st.messages.saturating_add(1);
         if let Some(q) = st.queues.get_mut(priority(topic)) {
-            q.push_back((topic, payload));
+            q.push_back(Entry { topic, payload, _charge: charge });
         }
         drop(st);
         self.notify.notify_one();
@@ -82,10 +142,10 @@ impl OutboundQueue {
         if st.closed {
             return Some(None);
         }
-        let item = st.queues.iter_mut().find_map(VecDeque::pop_front)?;
-        st.bytes = st.bytes.saturating_sub(item.1.len());
+        let entry = st.queues.iter_mut().find_map(VecDeque::pop_front)?;
+        st.bytes = st.bytes.saturating_sub(entry.payload.len());
         st.messages = st.messages.saturating_sub(1);
-        Some(Some(item))
+        Some(Some((entry.topic, entry.payload)))
     }
 
     /// Wait for the next message; `None` once the queue is closed.
@@ -101,19 +161,20 @@ impl OutboundQueue {
         }
     }
 
-    /// Close the queue: pending and future messages are discarded.
+    /// Close the queue: pending and future messages are discarded and their
+    /// budget is released before this returns.
     pub(crate) fn close(&self) {
         let mut st = self.lock();
         st.closed = true;
-        st.queues.iter_mut().for_each(VecDeque::clear);
+        let discarded = std::mem::take(&mut st.queues);
         st.bytes = 0;
         st.messages = 0;
         drop(st);
+        drop(discarded);
         self.notify.notify_one();
     }
 
-    /// Bytes currently queued.
-    #[cfg(test)]
+    /// Bytes currently queued: how far behind this peer is.
     pub(crate) fn queued_bytes(&self) -> usize {
         self.lock().bytes
     }
@@ -122,41 +183,82 @@ impl OutboundQueue {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
     use std::time::Duration;
 
     fn msg(n: usize) -> Bytes {
         Bytes::from(vec![0u8; n])
     }
 
+    /// Push with a charge from an unlimited budget.
+    trait PushFree {
+        fn push_free(&self, topic: Topic, payload: Bytes) -> Result<(), PushError>;
+    }
+
+    impl PushFree for OutboundQueue {
+        fn push_free(&self, topic: Topic, payload: Bytes) -> Result<(), PushError> {
+            let charge = Budget::new(usize::MAX).try_charge(payload.len()).unwrap();
+            self.push(topic, payload, charge)
+        }
+    }
+
+    #[test]
+    fn global_budget_is_shared_and_released() {
+        let budget = Budget::new(100);
+        let (a, b) = (OutboundQueue::new(100, 10), OutboundQueue::new(100, 10));
+        // A broadcast payload queued for two peers is charged once.
+        let shared = budget.try_charge(60).unwrap();
+        a.push(Topic::Consensus, msg(60), shared.clone()).unwrap();
+        b.push(Topic::Consensus, msg(60), shared).unwrap();
+        assert_eq!(budget.used(), 60);
+        assert!(budget.try_charge(41).is_none(), "over the limit");
+        let c = budget.try_charge(40).unwrap();
+        assert_eq!(budget.used(), 100);
+        drop(c);
+        // Released only once no queue holds the payload any more.
+        a.close();
+        assert_eq!(budget.used(), 60);
+        assert!(b.try_pop().unwrap().is_some());
+        assert_eq!(budget.used(), 0);
+        assert!(budget.try_charge(usize::MAX).is_none(), "no overflow");
+    }
+
+    #[test]
+    fn a_rejected_push_keeps_nothing() {
+        let budget = Budget::new(1000);
+        let q = OutboundQueue::new(10, 10);
+        let charge = budget.try_charge(11).unwrap();
+        assert_eq!(q.push(Topic::Sync, msg(11), charge), Err(PushError::Full));
+        assert_eq!(budget.used(), 0, "the charge went away with the message");
+    }
+
     #[test]
     fn byte_budget_is_enforced() {
         let q = OutboundQueue::new(100, 1000);
-        q.push(Topic::Transactions, msg(60)).unwrap();
-        q.push(Topic::Transactions, msg(40)).unwrap();
-        assert_eq!(q.push(Topic::Transactions, msg(1)), Err(PushError::Full));
+        q.push_free(Topic::Transactions, msg(60)).unwrap();
+        q.push_free(Topic::Transactions, msg(40)).unwrap();
+        assert_eq!(q.push_free(Topic::Transactions, msg(1)), Err(PushError::Full));
         assert_eq!(q.queued_bytes(), 100);
         // A single message larger than the budget never fits.
         let q = OutboundQueue::new(100, 1000);
-        assert_eq!(q.push(Topic::Consensus, msg(101)), Err(PushError::Full));
+        assert_eq!(q.push_free(Topic::Consensus, msg(101)), Err(PushError::Full));
     }
 
     #[test]
     fn message_budget_is_enforced() {
         let q = OutboundQueue::new(1 << 20, 2);
-        q.push(Topic::Sync, msg(0)).unwrap();
-        q.push(Topic::Sync, msg(0)).unwrap();
-        assert_eq!(q.push(Topic::Sync, msg(0)), Err(PushError::Full));
+        q.push_free(Topic::Sync, msg(0)).unwrap();
+        q.push_free(Topic::Sync, msg(0)).unwrap();
+        assert_eq!(q.push_free(Topic::Sync, msg(0)), Err(PushError::Full));
     }
 
     #[tokio::test]
     async fn pops_by_priority_then_fifo() {
         let q = OutboundQueue::new(1 << 20, 100);
-        q.push(Topic::Transactions, Bytes::from_static(b"t1")).unwrap();
-        q.push(Topic::Sync, Bytes::from_static(b"s1")).unwrap();
-        q.push(Topic::Consensus, Bytes::from_static(b"c1")).unwrap();
-        q.push(Topic::Transactions, Bytes::from_static(b"t2")).unwrap();
-        q.push(Topic::Consensus, Bytes::from_static(b"c2")).unwrap();
+        q.push_free(Topic::Transactions, Bytes::from_static(b"t1")).unwrap();
+        q.push_free(Topic::Sync, Bytes::from_static(b"s1")).unwrap();
+        q.push_free(Topic::Consensus, Bytes::from_static(b"c1")).unwrap();
+        q.push_free(Topic::Transactions, Bytes::from_static(b"t2")).unwrap();
+        q.push_free(Topic::Consensus, Bytes::from_static(b"c2")).unwrap();
         let mut order = Vec::new();
         for _ in 0..5 {
             order.push(q.pop().await.unwrap().1);
@@ -172,10 +274,10 @@ mod tests {
     #[tokio::test]
     async fn pop_frees_budget() {
         let q = OutboundQueue::new(10, 10);
-        q.push(Topic::Sync, msg(10)).unwrap();
-        assert_eq!(q.push(Topic::Sync, msg(1)), Err(PushError::Full));
+        q.push_free(Topic::Sync, msg(10)).unwrap();
+        assert_eq!(q.push_free(Topic::Sync, msg(1)), Err(PushError::Full));
         q.pop().await.unwrap();
-        q.push(Topic::Sync, msg(10)).unwrap();
+        q.push_free(Topic::Sync, msg(10)).unwrap();
     }
 
     #[tokio::test]
@@ -188,7 +290,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(20)).await;
         q.close();
         assert_eq!(consumer.await.unwrap(), None);
-        assert_eq!(q.push(Topic::Sync, msg(1)), Err(PushError::Closed));
+        assert_eq!(q.push_free(Topic::Sync, msg(1)), Err(PushError::Closed));
     }
 
     #[tokio::test]
@@ -199,7 +301,7 @@ mod tests {
             async move { q.pop().await }
         });
         tokio::time::sleep(Duration::from_millis(20)).await;
-        q.push(Topic::Consensus, Bytes::from_static(b"x")).unwrap();
+        q.push_free(Topic::Consensus, Bytes::from_static(b"x")).unwrap();
         assert_eq!(consumer.await.unwrap(), Some((Topic::Consensus, Bytes::from_static(b"x"))));
     }
 }

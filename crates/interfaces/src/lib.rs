@@ -33,7 +33,7 @@ pub use application::{AppError, Application, ProposalContext};
 pub use execution::{
     BlockEnv, CallRequest, CallResult, ExecutionError, ExecutionOutcome, Executor, RejectedTx,
 };
-pub use network::{Network, NetworkError, NetworkHandler, PeerId, Topic};
+pub use network::{Misbehaviour, Network, NetworkError, NetworkHandler, PeerId, Topic};
 pub use storage::{
     AccountChange, AccountInfo, BlockStore, StateChanges, StateStore, StateView, Storage,
     StorageError, TxLocation,

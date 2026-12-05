@@ -33,6 +33,11 @@
 //!
 //! The responder checks magic, version, chain id and self-connection before
 //! doing any expensive work, and only answers flight 1 if they pass.
+//!
+//! The expensive work itself (ML-KEM key generation, encapsulation and
+//! decapsulation, ML-DSA signing and verification) runs on tokio's blocking
+//! thread pool, so that a burst of handshakes cannot stall the async worker
+//! threads that carry consensus traffic.
 
 use crate::PeerId;
 use crate::cipher::{CipherError, Session, SessionKeys, TAG_LEN};
@@ -42,6 +47,7 @@ use artex_crypto::{
     KemPublicKey, Keypair, PUBLIC_KEY_LEN, PublicKey, SIGNATURE_LEN, Signature,
 };
 use sha3::{Digest, Sha3_256};
+use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 
 /// Version of the wire protocol. Peers must match exactly.
@@ -101,6 +107,10 @@ pub enum HandshakeError {
     /// The handshake did not finish in time.
     #[error("handshake timed out")]
     Timeout,
+    /// The blocking task running the handshake crypto failed (the runtime is
+    /// shutting down).
+    #[error("handshake worker failed")]
+    Worker,
 }
 
 impl From<CipherError> for HandshakeError {
@@ -134,9 +144,10 @@ pub fn peer_id_of(node_key: &PublicKey) -> PeerId {
 
 /// Our node identity and the chain we are on.
 pub(crate) struct LocalIdentity {
-    /// Boxed: an expanded ML-DSA-65 key is ~35 KB, too much to move around
-    /// inside futures.
-    keypair: Box<Keypair>,
+    /// Behind an `Arc`: an expanded ML-DSA-65 key is ~35 KB, too much to
+    /// move around inside futures, and the blocking threads that sign
+    /// transcripts share it.
+    keypair: Arc<Keypair>,
     /// The node key we present. Equal to `keypair.public_key()` except in
     /// tests that forge identities.
     public: PublicKey,
@@ -148,7 +159,7 @@ impl LocalIdentity {
     pub(crate) fn new(keypair: Keypair, chain_id: u64) -> Self {
         let public = keypair.public_key();
         let peer_id = peer_id_of(&public);
-        Self { keypair: Box::new(keypair), public, peer_id, chain_id }
+        Self { keypair: Arc::new(keypair), public, peer_id, chain_id }
     }
 
     /// Test hook: present `claimed` as our node key while signing with
@@ -156,15 +167,17 @@ impl LocalIdentity {
     #[cfg(test)]
     pub(crate) fn impostor(keypair: Keypair, claimed: PublicKey, chain_id: u64) -> Self {
         let peer_id = peer_id_of(&claimed);
-        Self { keypair: Box::new(keypair), public: claimed, peer_id, chain_id }
+        Self { keypair: Arc::new(keypair), public: claimed, peer_id, chain_id }
     }
 
     pub(crate) fn peer_id(&self) -> PeerId {
         self.peer_id
     }
 
-    fn sign_transcript(&self, role: Role, t: &[u8; 32]) -> Result<Signature, HandshakeError> {
-        Ok(self.keypair.sign(Domain::PeerHandshake, &auth_message(role, t))?)
+    /// Sign the transcript `t` in `role`, on the blocking pool.
+    async fn sign_transcript(&self, role: Role, t: [u8; 32]) -> Result<Signature, HandshakeError> {
+        let keypair = self.keypair.clone();
+        offload(move || Ok(keypair.sign(Domain::PeerHandshake, &auth_message(role, &t))?)).await
     }
 
     /// Validate a peer's Hello against our own parameters.
@@ -272,15 +285,29 @@ pub(crate) fn auth_message(role: Role, t: &[u8; 32]) -> Vec<u8> {
     m
 }
 
-fn verify_peer(
-    key: &PublicKey,
+/// Run CPU-heavy handshake crypto on tokio's blocking pool instead of an
+/// async worker thread. A panic in `work` becomes an error, not a crash.
+pub(crate) async fn offload<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, HandshakeError> + Send + 'static,
+) -> Result<T, HandshakeError> {
+    tokio::task::spawn_blocking(work).await.map_err(|_| HandshakeError::Worker)?
+}
+
+/// Check the peer's signature over `t` (on the blocking pool); returns the
+/// key on success.
+async fn verify_peer(
+    key: PublicKey,
     role: Role,
-    t: &[u8; 32],
-    plaintext: &[u8],
-) -> Result<(), HandshakeError> {
-    let sig = Signature::from_bytes(plaintext).map_err(|_| HandshakeError::BadSignature)?;
-    key.verify(Domain::PeerHandshake, &auth_message(role, t), &sig)
-        .map_err(|_| HandshakeError::BadSignature)
+    t: [u8; 32],
+    plaintext: Vec<u8>,
+) -> Result<PublicKey, HandshakeError> {
+    offload(move || {
+        let sig = Signature::from_bytes(&plaintext).map_err(|_| HandshakeError::BadSignature)?;
+        key.verify(Domain::PeerHandshake, &auth_message(role, &t), &sig)
+            .map_err(|_| HandshakeError::BadSignature)?;
+        Ok(key)
+    })
+    .await
 }
 
 fn plain_message(body: &[u8]) -> Result<Vec<u8>, HandshakeError> {
@@ -329,7 +356,7 @@ pub(crate) async fn initiator_start<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
     local: &LocalIdentity,
 ) -> Result<InitiatorAwait, HandshakeError> {
-    let kem = KemKeypair::generate()?;
+    let kem = offload(|| Ok(KemKeypair::generate()?)).await?;
     let local_hello = local.hello(&kem)?.encode();
     send(stream, &plain_message(&local_hello)?).await?;
 
@@ -353,25 +380,26 @@ impl InitiatorAwait {
         stream: &mut S,
         local: &LocalIdentity,
     ) -> Result<Established, HandshakeError> {
-        let ss_r = self.kem.decapsulate(&self.ct_r)?;
-        let (ct_i, ss_i) = self.remote.kem_key.encapsulate()?;
-        let t = transcript(&self.local_hello, &self.remote_hello, &ct_i, &self.ct_r);
-        let mut session = SessionKeys::derive(&t, &ss_i, &ss_r)?.initiator_session();
-        drop(self.kem); // ephemeral secret no longer needed
+        let Self { local_hello, remote_hello, remote, remote_id, kem, ct_r } = self;
+        let Hello { node_key, kem_key, .. } = remote;
+        let (ct_i, mut session, t) = offload(move || {
+            let ss_r = kem.decapsulate(&ct_r)?;
+            drop(kem); // ephemeral secret no longer needed
+            let (ct_i, ss_i) = kem_key.encapsulate()?;
+            let t = transcript(&local_hello, &remote_hello, &ct_i, &ct_r);
+            let session = SessionKeys::derive(&t, &ss_i, &ss_r)?.initiator_session();
+            Ok((ct_i, session, t))
+        })
+        .await?;
 
-        let sig = local.sign_transcript(Role::Initiator, &t)?;
+        let sig = local.sign_transcript(Role::Initiator, t).await?;
         let mut flight3 = plain_message(ct_i.as_bytes())?;
         flight3.extend_from_slice(&seal_frame(&mut session.send, &[sig.as_bytes()])?);
         send(stream, &flight3).await?;
 
         let pt = read_sealed_exact(stream, &mut session.recv, AUTH_FRAME_LEN).await?;
-        verify_peer(&self.remote.node_key, Role::Responder, &t, &pt)?;
-        Ok(Established {
-            peer_id: self.remote_id,
-            peer_key: self.remote.node_key,
-            session,
-            transcript: t,
-        })
+        let peer_key = verify_peer(node_key, Role::Responder, t, pt).await?;
+        Ok(Established { peer_id: remote_id, peer_key, session, transcript: t })
     }
 }
 
@@ -405,9 +433,15 @@ impl ResponderHello {
         stream: &mut S,
         local: &LocalIdentity,
     ) -> Result<ResponderVerified, HandshakeError> {
-        let kem = KemKeypair::generate()?;
+        let Self { remote_hello, remote, remote_id } = self;
+        let Hello { node_key, kem_key, .. } = remote;
+        let (kem, ct_r, ss_r) = offload(move || {
+            let kem = KemKeypair::generate()?;
+            let (ct_r, ss_r) = kem_key.encapsulate()?;
+            Ok((kem, ct_r, ss_r))
+        })
+        .await?;
         let local_hello = local.hello(&kem)?.encode();
-        let (ct_r, ss_r) = self.remote.kem_key.encapsulate()?;
         let mut flight2 = Vec::with_capacity(FLIGHT2_LEN);
         flight2.extend_from_slice(&local_hello);
         flight2.extend_from_slice(ct_r.as_bytes());
@@ -415,19 +449,17 @@ impl ResponderHello {
 
         let ct_bytes = read_plain_exact(stream, HYBRID_CIPHERTEXT_LEN).await?;
         let ct_i = KemCiphertext::from_bytes(&ct_bytes)?;
-        let ss_i = kem.decapsulate(&ct_i)?;
-        drop(kem);
-        let t = transcript(&self.remote_hello, &local_hello, &ct_i, &ct_r);
-        let mut session = SessionKeys::derive(&t, &ss_i, &ss_r)?.responder_session();
+        let (mut session, t) = offload(move || {
+            let ss_i = kem.decapsulate(&ct_i)?;
+            drop(kem); // ephemeral secret no longer needed
+            let t = transcript(&remote_hello, &local_hello, &ct_i, &ct_r);
+            Ok((SessionKeys::derive(&t, &ss_i, &ss_r)?.responder_session(), t))
+        })
+        .await?;
 
         let pt = read_sealed_exact(stream, &mut session.recv, AUTH_FRAME_LEN).await?;
-        verify_peer(&self.remote.node_key, Role::Initiator, &t, &pt)?;
-        Ok(ResponderVerified {
-            remote_id: self.remote_id,
-            remote_key: self.remote.node_key,
-            session,
-            t,
-        })
+        let remote_key = verify_peer(node_key, Role::Initiator, t, pt).await?;
+        Ok(ResponderVerified { remote_id, remote_key, session, t })
     }
 }
 
@@ -447,7 +479,7 @@ impl ResponderVerified {
         stream: &mut S,
         local: &LocalIdentity,
     ) -> Result<Established, HandshakeError> {
-        let sig = local.sign_transcript(Role::Responder, &self.t)?;
+        let sig = local.sign_transcript(Role::Responder, self.t).await?;
         let frame = seal_frame(&mut self.session.send, &[sig.as_bytes()])?;
         send(stream, &frame).await?;
         Ok(Established {
