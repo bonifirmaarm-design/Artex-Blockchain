@@ -619,10 +619,24 @@ async fn inbound_queue_is_bounded_in_bytes() {
     });
     let capture = Arc::new(Capture::default());
     let handle = spawn_with(&cluster, 0, app.clone(), capture, 64);
-    // Proposals of ~4 MiB each (oversized extra data still decodes).
+    // Proposals of ~4 MiB each: 32 transactions of 128 KiB (the queue only
+    // decodes; it does not check the block).
     let mut proposal = timed_proposal(&cluster, unix_ms());
-    proposal.block.header.extra_data = Bytes::from(vec![1u8; 4 << 20]);
+    let tx = artex_primitives::Transaction {
+        chain_id: CHAIN,
+        nonce: 0,
+        max_priority_fee_per_gas: 1,
+        max_fee_per_gas: 1_000_000_000,
+        gas_limit: 21_000,
+        to: artex_primitives::TxKind::Create,
+        value: artex_primitives::U256::ZERO,
+        input: Bytes::from(vec![1u8; 128 << 10]),
+    }
+    .sign(&cluster.keys[0], false)
+    .unwrap();
+    proposal.block.transactions = vec![tx; 32];
     let big = ConsensusMessage::from(proposal).encode();
+    assert!(big.len() >= 4 << 20);
     let accepted = (0..32).filter(|_| handle.on_message(peer_id(1), &big).is_ok()).count();
     // Small messages still fit after the large ones were refused.
     let vote = ConsensusMessage::from(dummy_vote(&cluster)).encode();
