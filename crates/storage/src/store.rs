@@ -1,9 +1,10 @@
 //! The database handle and the [`BlockStore`] / [`StateStore`] implementation.
 
 use crate::codec::{
-    db, decode, decode_location, encode_account, encode_location, storage_key, storage_range,
+    db, decode, decode_location, encode_account, encode_location, node_key, node_range,
+    storage_key, storage_range,
 };
-use crate::root::{self, RootOutcome};
+use crate::root::{self, StatePlan, TxnState};
 use crate::snapshot::Snapshot;
 use crate::tables::*;
 use alloy_primitives::{B256, keccak256};
@@ -28,6 +29,8 @@ pub struct Store {
     pub(crate) db: Database,
     /// Serialises commits so the root computed before writing is still valid.
     commit_lock: Mutex<()>,
+    /// Rows of dead storage tries each commit deletes, at most.
+    gc_budget: usize,
 }
 
 impl core::fmt::Debug for Store {
@@ -53,30 +56,37 @@ impl Store {
     fn from_db(database: Database) -> Result<Self, StorageError> {
         let txn = database.begin_write().map_err(db_err)?;
         {
-            // Opening a table in a write transaction creates it.
+            // Opening a table in a write transaction creates it. On a
+            // refused database the transaction is dropped: nothing changes.
             let mut meta = txn.open_table(META).map_err(db)?;
             for t in [HEADERS, BLOCKS, CERTIFICATES, RECEIPTS] {
                 txn.open_table(t).map_err(db)?;
             }
             txn.open_table(BLOCK_NUMBERS).map_err(db)?;
-            for t in [TX_INDEX, ACCOUNTS, STORAGE, STORAGE_ROOTS, CODE, PUBLIC_KEYS] {
+            for t in [TX_INDEX, ACCOUNTS, STORAGE, TRIE_NODES, CODE, PUBLIC_KEYS] {
                 txn.open_table(t).map_err(db)?;
             }
+            txn.open_table(GARBAGE).map_err(db)?;
             let schema = meta.get(META_SCHEMA).map_err(db)?.map(|v| v.value());
+            let has_head = meta.get(META_HEAD).map_err(db)?.is_some();
             match schema {
-                None => {
+                None if !has_head => {
                     meta.insert(META_SCHEMA, SCHEMA_VERSION).map_err(db)?;
+                    meta.insert(META_NEXT_STORAGE_ID, FIRST_STORAGE_ID).map_err(db)?;
                 }
                 Some(SCHEMA_VERSION) => {}
-                Some(v) => {
+                found => {
+                    let found = found.map_or_else(|| "none".to_string(), |v| v.to_string());
                     return Err(StorageError::InvalidData(format!(
-                        "database schema {v}, this node supports {SCHEMA_VERSION}"
+                        "database schema {found}, this node supports only {SCHEMA_VERSION} \
+                         (persisted state trie); there is no migration: delete the database \
+                         and resync from genesis"
                     )));
                 }
             }
         }
         txn.commit().map_err(db)?;
-        Ok(Self { db: database, commit_lock: Mutex::new(()) })
+        Ok(Self { db: database, commit_lock: Mutex::new(()), gc_budget: GC_ROWS_PER_COMMIT })
     }
 
     /// Write the genesis block and initial state, or check that an existing
@@ -120,6 +130,15 @@ impl Store {
             }
             return Ok(existing);
         }
+        // The database holds no state yet: its tries are built from empty.
+        let plan =
+            root::compute(&TxnState::open(&rtxn)?, EMPTY_ROOT_HASH, FIRST_STORAGE_ID, &changes)?;
+        if plan.root != root {
+            return Err(StorageError::InvalidData(format!(
+                "genesis trie root {} differs from {root}",
+                plan.root
+            )));
+        }
         drop(rtxn);
 
         let genesis_block = Block {
@@ -131,7 +150,7 @@ impl Store {
         };
         let wtxn = self.db.begin_write().map_err(db_err)?;
         write_block(&wtxn, &genesis_block, &[], None, &[])?;
-        write_state(&wtxn, &changes, &BTreeMap::new())?;
+        write_state(&wtxn, &changes, &plan)?;
         wtxn.open_table(META).map_err(db)?.insert(META_HEAD, 0).map_err(db)?;
         wtxn.commit().map_err(db)?;
         Ok(header)
@@ -241,70 +260,133 @@ fn write_block(
     Ok(())
 }
 
+/// Write the state part of a block: the planned accounts, slots and trie
+/// nodes, plus code and keys from the (effective) changes.
 fn write_state(
     txn: &WriteTransaction,
     changes: &StateChanges,
-    storage_roots: &BTreeMap<alloy_primitives::Address, B256>,
+    plan: &StatePlan,
 ) -> Result<(), StorageError> {
     let mut accounts = txn.open_table(ACCOUNTS).map_err(db)?;
+    for (address, record) in &plan.accounts {
+        match record {
+            Some(r) => accounts.insert(address.as_slice(), encode_account(r).as_slice()),
+            None => accounts.remove(address.as_slice()),
+        }
+        .map_err(db)?;
+    }
+
     let mut storage = txn.open_table(STORAGE).map_err(db)?;
-    let mut roots = txn.open_table(STORAGE_ROOTS).map_err(db)?;
+    for (id, slot, value) in &plan.slots {
+        let key = storage_key(*id, slot);
+        if value.is_zero() {
+            storage.remove(key.as_slice()).map_err(db)?;
+        } else {
+            storage.insert(key.as_slice(), value.to_be_bytes::<32>().as_slice()).map_err(db)?;
+        }
+    }
+
+    let mut nodes = txn.open_table(TRIE_NODES).map_err(db)?;
+    for (trie, updates) in &plan.nodes {
+        for path in &updates.removed {
+            nodes.remove(node_key(*trie, path).as_slice()).map_err(db)?;
+        }
+        for (path, rlp) in &updates.written {
+            nodes.insert(node_key(*trie, path).as_slice(), rlp.as_slice()).map_err(db)?;
+        }
+    }
+
+    let mut garbage = txn.open_table(GARBAGE).map_err(db)?;
+    for id in &plan.garbage {
+        garbage.insert(*id, ()).map_err(db)?;
+    }
+    txn.open_table(META)
+        .map_err(db)?
+        .insert(META_NEXT_STORAGE_ID, plan.next_storage_id)
+        .map_err(db)?;
+
     let mut code_table = txn.open_table(CODE).map_err(db)?;
     let mut keys = txn.open_table(PUBLIC_KEYS).map_err(db)?;
-
     for (address, change) in &changes.accounts {
-        let addr = address.as_slice();
-        let wipe = match change {
-            AccountChange::Deleted => {
-                accounts.remove(addr).map_err(db)?;
-                true
-            }
-            AccountChange::Updated { wipe_storage, .. } => *wipe_storage,
+        let AccountChange::Updated { code, public_key, .. } = change else {
+            continue;
         };
-        if wipe {
-            let (start, end) = storage_range(address);
-            storage.retain_in(start.as_slice()..=end.as_slice(), |_, _| false).map_err(db)?;
+        if let Some(code) = code {
+            code_table.insert(keccak256(code).as_slice(), code.as_ref()).map_err(db)?;
         }
-        if let AccountChange::Updated { info, storage: slots, code, public_key, .. } = change {
-            accounts.insert(addr, encode_account(info).as_slice()).map_err(db)?;
-            for (slot, value) in slots {
-                let key = storage_key(address, slot);
-                if value.is_zero() {
-                    storage.remove(key.as_slice()).map_err(db)?;
-                } else {
-                    storage
-                        .insert(key.as_slice(), value.to_be_bytes::<32>().as_slice())
-                        .map_err(db)?;
+        if let Some(pk) = public_key {
+            let addr = address.as_slice();
+            let existing = keys.get(addr).map_err(db)?.map(|v| v.value().to_vec());
+            match existing {
+                Some(old) if old != pk.as_bytes() => {
+                    return Err(StorageError::InvalidData(format!(
+                        "{address} already has a different public key"
+                    )));
                 }
-            }
-            if let Some(code) = code {
-                code_table.insert(keccak256(code).as_slice(), code.as_ref()).map_err(db)?;
-            }
-            if let Some(pk) = public_key {
-                let existing = keys.get(addr).map_err(db)?.map(|v| v.value().to_vec());
-                match existing {
-                    Some(old) if old != pk.as_bytes() => {
-                        return Err(StorageError::InvalidData(format!(
-                            "{address} already has a different public key"
-                        )));
-                    }
-                    Some(_) => {}
-                    None => {
-                        keys.insert(addr, pk.as_bytes()).map_err(db)?;
-                    }
+                Some(_) => {}
+                None => {
+                    keys.insert(addr, pk.as_bytes()).map_err(db)?;
                 }
-            }
-        }
-        match storage_roots.get(address) {
-            Some(r) if *r != EMPTY_ROOT_HASH => {
-                roots.insert(addr, r.as_slice()).map_err(db)?;
-            }
-            _ => {
-                roots.remove(addr).map_err(db)?;
             }
         }
     }
     Ok(())
+}
+
+/// Rows of dead storage tries deleted per commit, at most.
+pub(crate) const GC_ROWS_PER_COMMIT: usize = 1024;
+
+/// Delete up to `budget` rows (slots and trie nodes) of storage tries no
+/// account refers to any more, oldest first. Bounded, so a block that wiped
+/// a huge storage costs each later block only a constant amount. Returns
+/// the number of rows deleted.
+fn collect_garbage(txn: &WriteTransaction, budget: usize) -> Result<usize, StorageError> {
+    let mut garbage = txn.open_table(GARBAGE).map_err(db)?;
+    let mut storage = txn.open_table(STORAGE).map_err(db)?;
+    let mut nodes = txn.open_table(TRIE_NODES).map_err(db)?;
+    let mut deleted = 0usize;
+    loop {
+        let left = budget.saturating_sub(deleted);
+        if left == 0 {
+            break;
+        }
+        let Some(id) = garbage.first().map_err(db)?.map(|(k, _)| k.value()) else {
+            break;
+        };
+        let (start, end) = storage_range(id);
+        deleted = deleted.saturating_add(delete_range(&mut storage, &start, &end, left)?);
+        let left = budget.saturating_sub(deleted);
+        let (start, end) = node_range(id);
+        let n = delete_range(&mut nodes, &start, &end, left)?;
+        deleted = deleted.saturating_add(n);
+        if n < left {
+            // Both ranges are exhausted.
+            garbage.remove(id).map_err(db)?;
+        }
+    }
+    Ok(deleted)
+}
+
+/// Delete up to `limit` keys in `start..=end`; returns how many.
+fn delete_range(
+    table: &mut redb::Table<'_, &'static [u8], &'static [u8]>,
+    start: &[u8],
+    end: &[u8],
+    limit: usize,
+) -> Result<usize, StorageError> {
+    if limit == 0 {
+        return Ok(0);
+    }
+    let keys = table
+        .range(start..=end)
+        .map_err(db)?
+        .take(limit)
+        .map(|entry| entry.map(|(k, _)| k.value().to_vec()).map_err(db))
+        .collect::<Result<Vec<_>, _>>()?;
+    for key in &keys {
+        table.remove(key.as_slice()).map_err(db)?;
+    }
+    Ok(keys.len())
 }
 
 impl BlockStore for Store {
@@ -387,6 +469,95 @@ impl BlockStore for Store {
     }
 }
 
+impl Store {
+    /// Root of (head state + already-expanded `eff`), and its write plan.
+    fn plan(txn: &ReadTransaction, eff: &StateChanges) -> Result<StatePlan, StorageError> {
+        // Without a head (no genesis yet) the state is empty.
+        let state_root = match head_number(txn)? {
+            Some(head) => {
+                read_header(txn, head)?
+                    .ok_or_else(|| StorageError::Corrupted(format!("missing head header {head}")))?
+                    .state_root
+            }
+            None => EMPTY_ROOT_HASH,
+        };
+        let next_id = txn
+            .open_table(META)
+            .map_err(db)?
+            .get(META_NEXT_STORAGE_ID)
+            .map_err(db)?
+            .map(|v| v.value())
+            .ok_or_else(|| StorageError::Corrupted("missing next storage id".into()))?;
+        root::compute(&TxnState::open(txn)?, state_root, next_id, eff)
+    }
+
+    /// Write a validated block whose effective changes are `eff`, after
+    /// checking its state root. The caller holds the commit lock.
+    fn write_checked(
+        &self,
+        rtxn: ReadTransaction,
+        block: &Block,
+        tx_hashes: &[TxHash],
+        certificate: Option<&CommitCertificate>,
+        receipts: &[Receipt],
+        eff: &StateChanges,
+    ) -> Result<(), StorageError> {
+        let plan = Self::plan(&rtxn, eff)?;
+        if plan.root != block.header.state_root {
+            return Err(StorageError::StateRootMismatch {
+                expected: block.header.state_root,
+                computed: plan.root,
+            });
+        }
+        // Commits are serialised, so the state read above is still the
+        // state the write transaction starts from.
+        drop(rtxn);
+
+        // Any error below drops `wtxn` uncommitted: redb rolls it back.
+        let wtxn = self.db.begin_write().map_err(db_err)?;
+        write_block(&wtxn, block, tx_hashes, certificate, receipts)?;
+        write_state(&wtxn, eff, &plan)?;
+        collect_garbage(&wtxn, self.gc_budget)?;
+        wtxn.open_table(META).map_err(db)?.insert(META_HEAD, block.header.number).map_err(db)?;
+        wtxn.commit().map_err(db)
+    }
+
+    /// Root for already-expanded changes (tests bypass the registry guard).
+    #[cfg(test)]
+    pub(crate) fn root_effective(&self, eff: &StateChanges) -> Result<B256, StorageError> {
+        Ok(Self::plan(&self.read()?, eff)?.root)
+    }
+
+    /// Commit already-expanded changes without the block checks (tests).
+    #[cfg(test)]
+    pub(crate) fn commit_effective(
+        &self,
+        block: &Block,
+        certificate: &CommitCertificate,
+        receipts: &[Receipt],
+        eff: &StateChanges,
+    ) -> Result<(), StorageError> {
+        let _guard = self.lock();
+        self.write_checked(self.read()?, block, &[], Some(certificate), receipts, eff)
+    }
+
+    /// Change how many garbage rows each commit deletes (tests).
+    #[cfg(test)]
+    pub(crate) fn set_gc_budget(&mut self, rows: usize) {
+        self.gc_budget = rows;
+    }
+
+    /// Run garbage collection alone with a given budget (tests).
+    #[cfg(test)]
+    pub(crate) fn collect_garbage(&self, budget: usize) -> Result<usize, StorageError> {
+        let _guard = self.lock();
+        let wtxn = self.db.begin_write().map_err(db_err)?;
+        let n = collect_garbage(&wtxn, budget)?;
+        wtxn.commit().map_err(db)?;
+        Ok(n)
+    }
+}
+
 impl StateStore for Store {
     fn latest_state(&self) -> Result<Arc<dyn StateView>, StorageError> {
         Ok(Arc::new(self.snapshot()?))
@@ -394,8 +565,8 @@ impl StateStore for Store {
 
     fn state_root_with(&self, changes: &StateChanges) -> Result<B256, StorageError> {
         let txn = self.read()?;
-        let eff = root::effective_changes(&txn, changes)?;
-        Ok(root::compute(&txn, &eff)?.root)
+        let eff = root::effective_changes(&TxnState::open(&txn)?, changes)?;
+        Ok(Self::plan(&txn, &eff)?.root)
     }
 
     fn commit(
@@ -449,21 +620,7 @@ impl StateStore for Store {
             return Err(StorageError::InvalidData("receipts do not match receipts_root".into()));
         }
 
-        let eff = root::effective_changes(&rtxn, changes)?;
-        let RootOutcome { root, storage_roots } = root::compute(&rtxn, &eff)?;
-        if root != block.header.state_root {
-            return Err(StorageError::StateRootMismatch {
-                expected: block.header.state_root,
-                computed: root,
-            });
-        }
-        drop(rtxn);
-
-        // Any error below drops `wtxn` uncommitted: redb rolls it back.
-        let wtxn = self.db.begin_write().map_err(db_err)?;
-        write_block(&wtxn, block, &tx_hashes, Some(certificate), receipts)?;
-        write_state(&wtxn, &eff, &storage_roots)?;
-        wtxn.open_table(META).map_err(db)?.insert(META_HEAD, number).map_err(db)?;
-        wtxn.commit().map_err(db)
+        let eff = root::effective_changes(&TxnState::open(&rtxn)?, changes)?;
+        self.write_checked(rtxn, block, &tx_hashes, Some(certificate), receipts, &eff)
     }
 }

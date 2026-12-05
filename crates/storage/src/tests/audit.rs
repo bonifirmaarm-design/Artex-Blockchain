@@ -2,10 +2,12 @@
 //! and corrupted records that must surface as errors rather than panics.
 
 use super::*;
+use crate::codec::{node_key, storage_key};
 use crate::tables::{
-    ACCOUNTS, BLOCKS, CERTIFICATES, HEADERS, META, META_HEAD, PUBLIC_KEYS, RECEIPTS, STORAGE,
-    STORAGE_ROOTS, TX_INDEX,
+    ACCOUNT_TRIE, ACCOUNTS, BLOCKS, CERTIFICATES, HEADERS, META, META_HEAD, PUBLIC_KEYS, RECEIPTS,
+    STORAGE, TRIE_NODES, TX_INDEX,
 };
+use alloy_trie::Nibbles;
 use redb::WriteTransaction;
 
 /// Write raw bytes behind the store's back, as disk corruption would.
@@ -142,6 +144,8 @@ fn corrupted_records_are_errors_not_panics() {
         let block = commit_transfer(&s, 0);
         let txh = block.transactions[0].hash();
         let alice = alice().address();
+        let registry_id = stored_account(&s, &KEY_REGISTRY_ADDRESS).unwrap().storage_id;
+        let alice_slot = key_registry_slot(&alice);
 
         corrupt(&s, |w| {
             w.open_table(BLOCKS).unwrap().insert(1, g).unwrap();
@@ -149,7 +153,7 @@ fn corrupted_records_are_errors_not_panics() {
             w.open_table(RECEIPTS).unwrap().insert(1, g).unwrap();
             w.open_table(PUBLIC_KEYS).unwrap().insert(alice.as_slice(), g).unwrap();
             w.open_table(ACCOUNTS).unwrap().insert(alice.as_slice(), g).unwrap();
-            let slot = crate::codec::storage_key(&alice, &U256::ZERO);
+            let slot = storage_key(registry_id, &alice_slot);
             w.open_table(STORAGE).unwrap().insert(slot.as_slice(), g).unwrap();
         });
         assert!(corrupted(s.block_by_number(1)));
@@ -161,9 +165,12 @@ fn corrupted_records_are_errors_not_panics() {
         assert!(corrupted(snap.account(&alice)));
         assert!(corrupted(snap.public_key(&alice)));
         assert!(corrupted(snap.storage(&alice, &U256::ZERO)));
+        assert!(corrupted(snap.storage(&KEY_REGISTRY_ADDRESS, &alice_slot)));
         drop(snap);
-        assert!(corrupted(s.state_root_with(&StateChanges::default())));
-        let changes = StateChanges::default();
+        // A root over a block touching the damaged account reads it.
+        let mut changes = StateChanges::default();
+        changes.accounts.insert(alice, update(info(5, U256::ZERO)));
+        assert!(corrupted(s.state_root_with(&changes)));
         let (b, cert, r) = make_block_with_root(&s, B256::ZERO);
         assert!(s.commit(&b, &cert, &r, &changes).is_err());
 
@@ -172,6 +179,7 @@ fn corrupted_records_are_errors_not_panics() {
         assert!(corrupted(s.head()));
         assert!(corrupted(s.header_by_number(1)));
         assert!(corrupted(s.latest_state().map(drop)));
+        assert!(corrupted(s.state_root_with(&StateChanges::default())));
         corrupt(&s, |w| w.open_table(META).unwrap().insert(META_HEAD, 99).map(drop).unwrap());
         assert!(corrupted(s.head()));
         corrupt(&s, |w| {
@@ -197,21 +205,103 @@ fn corrupted_records_are_errors_not_panics() {
         assert!(corrupted(s.transaction(&txh)));
         assert!(corrupted(s.receipt(&txh)));
     }
-    corrupt(&s, |w| {
-        let mut t = w.open_table(ACCOUNTS).unwrap();
-        t.insert(&[1u8, 2, 3][..], encode_info(&info(0, U256::ZERO)).as_slice()).unwrap();
-        let mut roots = w.open_table(STORAGE_ROOTS).unwrap();
-        roots.insert(alice().address().as_slice(), &[1u8; 3][..]).unwrap();
-    });
-    assert!(corrupted(s.state_root_with(&StateChanges::default())));
 }
 
-fn encode_info(info: &AccountInfo) -> Vec<u8> {
-    crate::codec::encode_account(info)
+/// A damaged, missing or misattributed trie node is an error, never a
+/// silently wrong root: every node read is checked against its parent's
+/// reference, and the root node against the root it must hash to.
+#[test]
+fn damaged_trie_nodes_are_detected() {
+    let validator_key = validator();
+    // Registering a second key updates both the account trie and the key
+    // registry's storage trie.
+    let register = || {
+        let mut c = StateChanges::default();
+        c.accounts.insert(
+            validator_key.address(),
+            AccountChange::Updated {
+                info: info(1, U256::ZERO),
+                wipe_storage: false,
+                storage: BTreeMap::new(),
+                code: None,
+                public_key: Some(validator_key.public_key()),
+            },
+        );
+        c
+    };
+    let root_path = Nibbles::new();
+    let fresh = || {
+        let s = store();
+        commit_transfer(&s, 0);
+        let registry = stored_account(&s, &KEY_REGISTRY_ADDRESS).unwrap();
+        (s, registry)
+    };
+
+    // The account trie's root node: altered, then missing.
+    let (s, _) = fresh();
+    let expected = s.state_root_with(&register()).unwrap();
+    let key = node_key(ACCOUNT_TRIE, &root_path);
+    let original = store_read(&s).open_table(TRIE_NODES).unwrap().get(key.as_slice()).unwrap();
+    let original = original.unwrap().value().to_vec();
+    let mut altered = original.clone();
+    *altered.last_mut().unwrap() ^= 1;
+    corrupt(&s, |w| {
+        w.open_table(TRIE_NODES)
+            .unwrap()
+            .insert(key.as_slice(), altered.as_slice())
+            .map(drop)
+            .unwrap()
+    });
+    assert!(corrupted(s.state_root_with(&register())));
+    corrupt(&s, |w| w.open_table(TRIE_NODES).unwrap().remove(key.as_slice()).map(drop).unwrap());
+    assert!(corrupted(s.state_root_with(&register())));
+    let (b, cert, r) = make_block(&s, vec![], &StateChanges::default());
+    assert!(corrupted(s.commit(&b, &cert, &r, &register())));
+    corrupt(&s, |w| {
+        w.open_table(TRIE_NODES)
+            .unwrap()
+            .insert(key.as_slice(), original.as_slice())
+            .map(drop)
+            .unwrap()
+    });
+    assert_eq!(s.state_root_with(&register()).unwrap(), expected);
+
+    // The registry's storage trie root node.
+    let (s, registry) = fresh();
+    let key = node_key(registry.storage_id, &root_path);
+    corrupt(&s, |w| {
+        w.open_table(TRIE_NODES).unwrap().insert(key.as_slice(), &b"\xc0"[..]).map(drop).unwrap()
+    });
+    assert!(corrupted(s.state_root_with(&register())));
+    // ...which a block not touching the registry never reads.
+    let mut c = StateChanges::default();
+    c.accounts.insert(bob(), update(info(0, ONE_COIN)));
+    assert!(s.state_root_with(&c).is_ok());
+
+    // A decodable account record pointing at the wrong storage root or at
+    // another trie's nodes.
+    for bad in [
+        crate::codec::StoredAccount { storage_root: B256::repeat_byte(1), ..registry.clone() },
+        crate::codec::StoredAccount { storage_id: ACCOUNT_TRIE, ..registry.clone() },
+    ] {
+        let (s, _) = fresh();
+        corrupt(&s, |w| {
+            let record = crate::codec::encode_account(&bad);
+            w.open_table(ACCOUNTS)
+                .unwrap()
+                .insert(KEY_REGISTRY_ADDRESS.as_slice(), record.as_slice())
+                .map(drop)
+                .unwrap()
+        });
+        assert!(corrupted(s.state_root_with(&register())), "{bad:?}");
+    }
 }
 
 /// A block with no transactions and an arbitrary state root.
-fn make_block_with_root(store: &Store, root: B256) -> (Block, CommitCertificate, Vec<Receipt>) {
+pub(super) fn make_block_with_root(
+    store: &Store,
+    root: B256,
+) -> (Block, CommitCertificate, Vec<Receipt>) {
     let parent = store.head().unwrap();
     let header = Header {
         parent_hash: parent.hash(),
@@ -234,21 +324,22 @@ fn make_block_with_root(store: &Store, root: B256) -> (Block, CommitCertificate,
     (block, cert, vec![])
 }
 
-// ------------------------------------------- known limitation (not fixed)
+// ------------------------------------------------- root cost (stage 8 fix)
 
-/// Every root computation reads and hashes *all* accounts, and reloads all
-/// slots of every account whose storage changed (including the key
-/// registry, which holds one slot per registered account). Cost and memory
-/// grow with the whole state, not with the block. An unrelated corrupted
-/// record proves the full scan: a computation proportional to the changes
-/// would never read it.
+/// PoC from the audit: every root computation used to read and hash *all*
+/// accounts, and reload all slots of every account whose storage changed
+/// (including the key registry, one slot per registered account), so the
+/// cost of a cheap block grew with the whole state. Now only the changed
+/// accounts and the trie paths to the changed keys are read. Unrelated
+/// corrupted records prove it: a full scan would trip over them.
 #[test]
-#[ignore = "known O(state) root computation (docs/ARCHITECTURE.md section 9): needs the incremental trie"]
 fn root_cost_is_proportional_to_the_changes() {
     let s = store();
+    commit_transfer(&s, 0); // alice registers her key
     let contract = Address::repeat_byte(0xcc);
     let mut slots = BTreeMap::new();
     slots.insert(U256::from(1u64), U256::from(1u64));
+    slots.insert(U256::from(2u64), U256::from(1u64));
     let mut c = StateChanges::default();
     c.accounts.insert(
         contract,
@@ -262,16 +353,27 @@ fn root_cost_is_proportional_to_the_changes() {
     );
     let (b, cert, r) = make_block(&s, vec![], &c);
     s.commit(&b, &cert, &r, &c).unwrap();
+    let contract_id = stored_account(&s, &contract).unwrap().storage_id;
+    let registry_id = stored_account(&s, &KEY_REGISTRY_ADDRESS).unwrap().storage_id;
 
     corrupt(&s, |w| {
         let unrelated = Address::repeat_byte(0x77);
         w.open_table(ACCOUNTS).unwrap().insert(unrelated.as_slice(), &b"junk"[..]).unwrap();
-        let other_slot = crate::codec::storage_key(&contract, &U256::from(9u64));
+        let other_slot = storage_key(contract_id, &U256::from(9u64));
         w.open_table(STORAGE).unwrap().insert(other_slot.as_slice(), &b"junk"[..]).unwrap();
+        // The whole key registry storage: its slots and its trie.
+        let slot = storage_key(registry_id, &key_registry_slot(&alice().address()));
+        w.open_table(STORAGE).unwrap().insert(slot.as_slice(), &b"junk"[..]).unwrap();
+        let root = node_key(registry_id, &Nibbles::new());
+        w.open_table(TRIE_NODES).unwrap().insert(root.as_slice(), &b"junk"[..]).unwrap();
     });
     let mut c = StateChanges::default();
     c.accounts.insert(bob(), update(info(0, ONE_COIN)));
     assert!(s.state_root_with(&c).is_ok(), "an unrelated account was read");
+    // Coins sent to the registry change its account leaf, not its storage.
+    let registry = stored_account(&s, &KEY_REGISTRY_ADDRESS).unwrap().info;
+    c.accounts.insert(KEY_REGISTRY_ADDRESS, update(AccountInfo { balance: ONE_COIN, ..registry }));
+    assert!(s.state_root_with(&c).is_ok(), "the registry's storage was read");
     let mut c = StateChanges::default();
     let mut slots = BTreeMap::new();
     slots.insert(U256::from(1u64), U256::from(2u64));
@@ -286,4 +388,6 @@ fn root_cost_is_proportional_to_the_changes() {
         },
     );
     assert!(s.state_root_with(&c).is_ok(), "an unrelated slot was read");
+    let (b, cert, r) = make_block(&s, vec![], &c);
+    s.commit(&b, &cert, &r, &c).unwrap();
 }
