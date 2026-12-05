@@ -143,6 +143,25 @@ pub trait BlockStore: Send + Sync {
     ) -> Result<Option<(SignedTransaction, TxLocation)>, StorageError>;
     /// Receipt of a committed transaction.
     fn receipt(&self, hash: &TxHash) -> Result<Option<Receipt>, StorageError>;
+    /// All receipts of the block at `number`, in transaction order.
+    ///
+    /// The default looks them up one by one; stores should override it
+    /// with a single read (block explorers and log queries call it often).
+    fn block_receipts(&self, number: BlockNumber) -> Result<Option<Vec<Receipt>>, StorageError> {
+        let Some(block) = self.block_by_number(number)? else {
+            return Ok(None);
+        };
+        block
+            .transactions
+            .iter()
+            .map(|tx| {
+                self.receipt(&tx.hash())?.ok_or_else(|| {
+                    StorageError::Corrupted(format!("missing receipt in block {number}"))
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .map(Some)
+    }
 }
 
 /// World-state access and atomic block commits.

@@ -5,24 +5,57 @@
 //! `watch` channel. Each subscription waits on that channel and then reads
 //! the new blocks from storage itself, so a slow subscriber never loses a
 //! block (up to [`MAX_BACKLOG`]) and an idle server polls only once.
+//!
+//! The logs of a new block are read once, into [`LogsCache`], and shared by
+//! every `logs` subscription: reading them costs O(n²) storage work for a
+//! block of n transactions.
 
-use crate::error::{internal, invalid_params};
+use crate::error::invalid_params;
 use crate::filter::LogFilter;
-use crate::methods::RpcContext;
-use crate::types::{RpcHeader, RpcLog};
+use crate::methods::{BlockLog, RpcContext};
+use crate::server::run_blocking;
+use crate::types::RpcHeader;
 use alloy_primitives::keccak256;
 use artex_interfaces::Storage;
 use jsonrpsee::server::{IdProvider, PendingSubscriptionSink, SubscriptionSink};
 use jsonrpsee::types::{ErrorObjectOwned, Params, SubscriptionId};
 use serde::Serialize;
 use std::borrow::Cow;
-use std::sync::Arc;
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
-use tokio::sync::watch;
+use tokio::sync::{OnceCell, Semaphore, watch};
 
 /// A subscriber further behind than this skips to the most recent blocks.
 pub(crate) const MAX_BACKLOG: u64 = 128;
+/// Blocks whose logs [`LogsCache`] keeps.
+const LOGS_CACHE_BLOCKS: usize = 4;
+
+/// The logs of one block, loaded at most once.
+type SharedLogs = Arc<OnceCell<Arc<Vec<BlockLog>>>>;
+
+/// Logs of the most recent blocks, shared by all `logs` subscriptions.
+#[derive(Default)]
+pub(crate) struct LogsCache {
+    blocks: Mutex<VecDeque<(u64, SharedLogs)>>,
+}
+
+impl LogsCache {
+    /// The (possibly not yet loaded) logs of block `number`.
+    fn entry(&self, number: u64) -> SharedLogs {
+        let mut blocks = self.blocks.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((_, logs)) = blocks.iter().find(|(n, _)| *n == number) {
+            return Arc::clone(logs);
+        }
+        let logs = SharedLogs::default();
+        blocks.push_back((number, Arc::clone(&logs)));
+        while blocks.len() > LOGS_CACHE_BLOCKS {
+            blocks.pop_front();
+        }
+        logs
+    }
+}
 
 /// What a subscription delivers.
 enum Kind {
@@ -49,15 +82,6 @@ fn parse_kind(params: &Params<'_>) -> Result<Kind, ErrorObjectOwned> {
         }
         _ => Err(invalid_params(format!("unknown subscription {name:?}"))),
     }
-}
-
-/// Run a storage read on the blocking pool.
-async fn blocking<T, F>(f: F) -> Option<T>
-where
-    T: Send + 'static,
-    F: FnOnce() -> T + Send + 'static,
-{
-    tokio::task::spawn_blocking(f).await.ok()
 }
 
 async fn send(sink: &SubscriptionSink, item: &impl Serialize) -> bool {
@@ -98,7 +122,7 @@ pub(crate) async fn subscribe(
         while last < latest {
             last = last.saturating_add(1);
             let delivered = match &kind {
-                Kind::NewHeads => send_head(&sink, &ctx.storage, last).await,
+                Kind::NewHeads => send_head(&sink, &ctx, last).await,
                 Kind::Logs(filter) => send_logs(&sink, &ctx, filter, last).await,
             };
             if !delivered {
@@ -109,9 +133,9 @@ pub(crate) async fn subscribe(
 }
 
 /// Send the header of block `number`. False if the subscription is over.
-async fn send_head(sink: &SubscriptionSink, storage: &Arc<dyn Storage>, number: u64) -> bool {
-    let storage = Arc::clone(storage);
-    let header = blocking(move || storage.header_by_number(number)).await;
+async fn send_head(sink: &SubscriptionSink, ctx: &Arc<RpcContext>, number: u64) -> bool {
+    let reader = Arc::clone(ctx);
+    let header = run_blocking(&ctx.light, move || reader.storage.header_by_number(number)).await;
     match header {
         Some(Ok(Some(h))) => send(sink, &RpcHeader::new(&h, &h.hash())).await,
         // Storage trouble: skip the block rather than drop the subscriber.
@@ -127,30 +151,29 @@ async fn send_logs(
     number: u64,
 ) -> bool {
     let reader = Arc::clone(ctx);
-    let filter = filter.clone();
-    let logs = blocking(move || -> Result<Vec<RpcLog>, ErrorObjectOwned> {
-        let mut out = Vec::new();
-        if !reader
-            .storage
-            .header_by_number(number)
-            .map_err(|e| internal(e.to_string()))?
-            .is_some_and(|h| filter.bloom_may_match(&h.logs_bloom))
-        {
-            return Ok(out);
-        }
-        if let Some(block) =
-            reader.storage.block_by_number(number).map_err(|e| internal(e.to_string()))?
-        {
-            reader.block_logs(&block, &filter, &mut out)?;
-        }
-        Ok(out)
-    })
-    .await;
-    let Some(Ok(logs)) = logs else {
+    let header = run_blocking(&ctx.light, move || reader.storage.header_by_number(number)).await;
+    // Storage trouble: skip the block rather than drop the subscriber.
+    let Some(Ok(Some(header))) = header else {
         return true;
     };
-    for log in &logs {
-        if !send(sink, log).await {
+    if !filter.bloom_may_match(&header.logs_bloom) {
+        return true;
+    }
+    let shared = ctx.logs_cache.entry(number);
+    let logs = shared
+        .get_or_try_init(|| async {
+            let reader = Arc::clone(ctx);
+            match run_blocking(&ctx.heavy, move || reader.all_block_logs(number)).await {
+                Some(Ok(logs)) => Ok(Arc::new(logs)),
+                _ => Err(()),
+            }
+        })
+        .await;
+    let Ok(logs) = logs else {
+        return true;
+    };
+    for log in logs.iter().filter(|l| filter.matches(&l.log)) {
+        if !send(sink, &log.to_rpc()).await {
             return false;
         }
     }
@@ -165,10 +188,12 @@ pub(crate) async fn watch_head(
 ) {
     let mut ticker = tokio::time::interval(interval);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // Its own permit, so a busy RPC never delays new-block notifications.
+    let lane = Arc::new(Semaphore::new(1));
     loop {
         ticker.tick().await;
         let reader = Arc::clone(&storage);
-        if let Some(Ok(h)) = blocking(move || reader.head()).await {
+        if let Some(Ok(h)) = run_blocking(&lane, move || reader.head()).await {
             head.send_if_modified(|current| {
                 let changed = *current != h.number;
                 *current = h.number;

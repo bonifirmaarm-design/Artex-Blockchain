@@ -1,6 +1,6 @@
 //! Pool of pending transactions.
 
-use artex_primitives::{Block, SignedTransaction, TxHash};
+use artex_primitives::{Address, Block, SignedTransaction, TxHash};
 
 /// Reasons a transaction is refused by the pool.
 #[derive(Debug, Clone, thiserror::Error, PartialEq, Eq)]
@@ -48,5 +48,13 @@ pub trait TxPool: Send + Sync {
     /// Whether the pool is empty.
     fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    /// The nonce `sender`'s next transaction should use, counting its
+    /// executable pooled transactions (`eth_getTransactionCount(.., "pending")`),
+    /// or `None` if the pool holds nothing executable for the sender.
+    fn pending_nonce(&self, sender: &Address) -> Option<u64> {
+        let _ = sender;
+        None
     }
 }

@@ -14,11 +14,12 @@ use crate::error::{
     limit_exceeded, pool, reverted, server_error, storage,
 };
 use crate::filter::LogFilter;
+use crate::pubsub::LogsCache;
 use crate::types::{
     Inclusion, RpcBlock, RpcCertificate, RpcFeeHistory, RpcLog, RpcReceipt, RpcTransaction,
     effective_gas_price,
 };
-use alloy_primitives::{B256, TxKind, U256, keccak256};
+use alloy_primitives::{B256, Log, TxKind, U256, keccak256};
 use artex_interfaces::{
     BlockEnv, CallRequest, CallResult, ExecutionError, Executor, StateView, Storage, TxPool,
 };
@@ -29,7 +30,8 @@ use jsonrpsee::types::Params;
 use serde::Deserialize;
 use serde_json::Value;
 use std::sync::Arc;
-use tokio::sync::watch;
+use std::time::{Duration, Instant};
+use tokio::sync::{Semaphore, watch};
 
 /// Reported by `web3_clientVersion`.
 pub(crate) const CLIENT_VERSION: &str = concat!("artex/v", env!("CARGO_PKG_VERSION"), "/rust");
@@ -42,6 +44,10 @@ pub(crate) const MAX_FEE_HISTORY_REWARD_BLOCKS: u64 = 128;
 const MAX_REWARD_PERCENTILES: usize = 100;
 /// How often `state_at` re-reads a moving head before giving up.
 const STATE_ATTEMPTS: usize = 3;
+/// Longest an `eth_getLogs` scan or an `eth_estimateGas` search may run;
+/// checked between blocks and between EVM runs (a single EVM run cannot be
+/// interrupted, it is bounded by the gas cap).
+pub(crate) const QUERY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Everything a handler needs.
 pub(crate) struct RpcContext {
@@ -51,6 +57,57 @@ pub(crate) struct RpcContext {
     pub config: RpcConfig,
     /// Height of the head block, refreshed by the head watcher.
     pub head: watch::Receiver<u64>,
+    /// Permits of [`Lane::Heavy`].
+    pub heavy: Arc<Semaphore>,
+    /// Permits of [`Lane::Light`].
+    pub light: Arc<Semaphore>,
+    /// Logs of recent blocks, shared by `logs` subscriptions.
+    pub logs_cache: LogsCache,
+}
+
+/// Which concurrency limit a blocking handler runs under.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Lane {
+    /// A few storage reads.
+    Light,
+    /// EVM runs and reads of many blocks or receipts: one call can keep a
+    /// thread busy for seconds, so only about one per CPU runs at a time.
+    Heavy,
+}
+
+/// A log of a block with its position, before filtering.
+#[derive(Debug, Clone)]
+pub(crate) struct BlockLog {
+    pub log: Log,
+    pub at: Inclusion,
+    pub tx_hash: B256,
+    pub log_index: u64,
+}
+
+impl BlockLog {
+    pub(crate) fn to_rpc(&self) -> RpcLog {
+        RpcLog::new(&self.log, &self.at, &self.tx_hash, self.log_index)
+    }
+}
+
+/// Approximate size of `log` in a JSON response (the strings plus field
+/// names and punctuation).
+fn json_size(log: &RpcLog) -> usize {
+    const FIXED: usize = 200;
+    let topics: usize = log.topics.iter().map(|t| t.len().saturating_add(3)).sum();
+    [
+        &log.address,
+        &log.data,
+        &log.block_number,
+        &log.block_hash,
+        &log.block_timestamp,
+        &log.transaction_hash,
+        &log.transaction_index,
+        &log.log_index,
+    ]
+    .iter()
+    .map(|s| s.len())
+    .fold(FIXED.saturating_add(topics), usize::saturating_add)
 }
 
 fn index_u32(i: usize) -> u32 {
@@ -62,6 +119,14 @@ fn tx_hashes(block: &Block) -> Vec<B256> {
 }
 
 impl RpcContext {
+    /// The semaphore of `lane`.
+    pub(crate) fn lane(&self, lane: Lane) -> &Arc<Semaphore> {
+        match lane {
+            Lane::Light => &self.light,
+            Lane::Heavy => &self.heavy,
+        }
+    }
+
     pub(crate) fn head(&self) -> RpcResult<Header> {
         self.storage.head().map_err(storage)
     }
@@ -128,19 +193,18 @@ impl RpcContext {
         }
     }
 
-    /// Receipts of the given transactions of `block`, in order.
-    ///
-    /// The storage interface only returns receipts one by one, by
-    /// transaction hash.
-    fn receipts(&self, hashes: &[B256]) -> RpcResult<Vec<Receipt>> {
-        hashes
-            .iter()
-            .map(|h| {
-                self.storage.receipt(h).map_err(storage)?.ok_or_else(|| {
-                    internal(format!("missing receipt of committed transaction {h}"))
-                })
-            })
-            .collect()
+    /// The receipts of `block`, in transaction order (one storage read).
+    fn receipts(&self, block: &Block) -> RpcResult<Vec<Receipt>> {
+        let number = block.header.number;
+        let receipts = self
+            .storage
+            .block_receipts(number)
+            .map_err(storage)?
+            .ok_or_else(|| internal(format!("missing receipts of block {number}")))?;
+        if receipts.len() != block.transactions.len() {
+            return Err(internal(format!("receipt count mismatch in block {number}")));
+        }
+        Ok(receipts)
     }
 
     /// Receipt objects of `block` for the transactions `want` selects.
@@ -151,7 +215,7 @@ impl RpcContext {
         want: impl Fn(usize) -> bool,
     ) -> RpcResult<Vec<RpcReceipt>> {
         let hashes: Vec<B256> = block.transactions.iter().take(count).map(|t| t.hash()).collect();
-        let receipts = self.receipts(&hashes)?;
+        let receipts = self.receipts(block)?;
         let block_hash = block.hash();
         let mut prev_gas = 0u64;
         let mut log_index = 0u64;
@@ -169,46 +233,83 @@ impl RpcContext {
         Ok(out)
     }
 
-    /// Append the logs of `block` matching `filter` to `out`.
-    pub(crate) fn block_logs(
+    /// Call `each` for every log of `block`, in order, with its position.
+    fn for_each_log(
         &self,
         block: &Block,
-        filter: &LogFilter,
-        out: &mut Vec<RpcLog>,
+        mut each: impl FnMut(&Log, &Inclusion, &B256, u64) -> RpcResult<()>,
     ) -> RpcResult<()> {
         let hashes = tx_hashes(block);
-        let receipts = self.receipts(&hashes)?;
+        let receipts = self.receipts(block)?;
         let block_hash = block.hash();
         let mut log_index = 0u64;
         for (i, (tx_hash, receipt)) in hashes.iter().zip(&receipts).enumerate() {
             let at = Inclusion::new(&block.header, block_hash, index_u32(i));
             for log in &receipt.logs {
-                if filter.matches(log) {
-                    out.push(RpcLog::new(log, &at, tx_hash, log_index));
-                }
+                each(log, &at, tx_hash, log_index)?;
                 log_index = log_index.saturating_add(1);
             }
         }
         Ok(())
     }
 
+    /// Every log of block `number` (empty if the block does not exist).
+    pub(crate) fn all_block_logs(&self, number: u64) -> RpcResult<Vec<BlockLog>> {
+        let mut out = Vec::new();
+        if let Some(block) = self.storage.block_by_number(number).map_err(storage)? {
+            self.for_each_log(&block, |log, at, tx_hash, log_index| {
+                out.push(BlockLog { log: log.clone(), at: *at, tx_hash: *tx_hash, log_index });
+                Ok(())
+            })?;
+        }
+        Ok(out)
+    }
+
+    /// Append the logs of `block` matching `filter` to `out`, failing as
+    /// soon as `out` holds more than `max_logs` logs or `max_response_size`
+    /// bytes of JSON (`bytes` carries the running size).
+    fn block_logs(
+        &self,
+        block: &Block,
+        filter: &LogFilter,
+        out: &mut Vec<RpcLog>,
+        bytes: &mut usize,
+    ) -> RpcResult<()> {
+        let max_bytes = usize::try_from(self.config.max_response_size).unwrap_or(usize::MAX);
+        self.for_each_log(block, |log, at, tx_hash, log_index| {
+            if !filter.matches(log) {
+                return Ok(());
+            }
+            let rpc = RpcLog::new(log, at, tx_hash, log_index);
+            *bytes = bytes.saturating_add(json_size(&rpc));
+            out.push(rpc);
+            if out.len() > self.config.max_logs {
+                return Err(limit_exceeded(format!(
+                    "query returned more than {} results; narrow the block range",
+                    self.config.max_logs
+                )));
+            }
+            if *bytes > max_bytes {
+                return Err(limit_exceeded(format!(
+                    "query returned more than {max_bytes} bytes; narrow the block range"
+                )));
+            }
+            Ok(())
+        })
+    }
+
     /// `eth_getLogs`.
     pub(crate) fn logs(&self, filter: &LogFilter) -> RpcResult<Vec<RpcLog>> {
         let mut out = Vec::new();
-        let too_many = || {
-            limit_exceeded(format!(
-                "query returned more than {} results; narrow the block range",
-                self.config.max_logs
-            ))
-        };
+        let mut bytes = 0usize;
         if let Some(h) = filter.block_hash {
             let block = self
                 .storage
                 .block_by_hash(&h)
                 .map_err(storage)?
                 .ok_or_else(|| server_error("unknown block"))?;
-            self.block_logs(&block, filter, &mut out)?;
-            return if out.len() > self.config.max_logs { Err(too_many()) } else { Ok(out) };
+            self.block_logs(&block, filter, &mut out, &mut bytes)?;
+            return Ok(out);
         }
 
         let head = self.head()?.number;
@@ -240,22 +341,29 @@ impl RpcContext {
                 self.config.max_logs_block_range
             )));
         }
+        let started = Instant::now();
         for number in from..=to {
             let Some(header) = self.storage.header_by_number(number).map_err(storage)? else {
                 break;
             };
+            // Also skips every block without logs, whatever the filter.
             if !filter.bloom_may_match(&header.logs_bloom) {
                 continue;
+            }
+            // Blocks with many transactions are expensive to scan (receipts
+            // are read one by one), so the whole scan has a time budget.
+            if started.elapsed() > QUERY_TIMEOUT {
+                return Err(limit_exceeded(format!(
+                    "query timeout exceeded ({}s); narrow the block range",
+                    QUERY_TIMEOUT.as_secs()
+                )));
             }
             let block = self
                 .storage
                 .block_by_number(number)
                 .map_err(storage)?
                 .ok_or_else(|| internal(format!("missing block {number}")))?;
-            self.block_logs(&block, filter, &mut out)?;
-            if out.len() > self.config.max_logs {
-                return Err(too_many());
-            }
+            self.block_logs(&block, filter, &mut out, &mut bytes)?;
         }
         Ok(out)
     }
@@ -270,7 +378,7 @@ impl RpcContext {
         if block.transactions.is_empty() {
             return Ok(zeros());
         }
-        let receipts = self.receipts(&tx_hashes(&block))?;
+        let receipts = self.receipts(&block)?;
         let base = header.base_fee_per_gas;
         let mut prev = 0u64;
         let mut tips: Vec<(u128, u64)> = block
@@ -366,7 +474,12 @@ pub(crate) fn get_balance(ctx: &RpcContext, p: Params<'_>) -> RpcResult<String> 
 pub(crate) fn get_transaction_count(ctx: &RpcContext, p: Params<'_>) -> RpcResult<String> {
     let (a, block) = address_and_block(&p)?;
     let (state, _) = ctx.state_at(block)?;
-    Ok(qty(state.account(&a).map_err(storage)?.map_or(0, |acc| acc.nonce)))
+    let nonce = state.account(&a).map_err(storage)?.map_or(0, |acc| acc.nonce);
+    if block == BlockId::Pending {
+        // Count executable pooled transactions so wallets don't reuse nonces.
+        return Ok(qty(ctx.pool.pending_nonce(&a).map_or(nonce, |n| n.max(nonce))));
+    }
+    Ok(qty(nonce))
 }
 
 pub(crate) fn get_code(ctx: &RpcContext, p: Params<'_>) -> RpcResult<String> {
@@ -723,7 +836,7 @@ pub(crate) fn estimate_gas(ctx: &RpcContext, p: Params<'_>) -> RpcResult<String>
             cap = cap.min(allowance);
         }
     }
-    let gas = estimate(ctx.executor.as_ref(), state.as_ref(), &env, request, cap)?;
+    let gas = estimate(ctx.executor.as_ref(), state.as_ref(), &env, request, cap, QUERY_TIMEOUT)?;
     Ok(qty(gas))
 }
 
@@ -734,18 +847,31 @@ const CALL_STIPEND: u64 = 2_300;
 /// Smallest gas limit in `(gas_used - 1, cap]` with which the call
 /// succeeds, by binary search; `gas_used` of a call at the cap is a lower
 /// bound (refunds and the 63/64 rule can make the needed limit higher).
+///
+/// The search runs the EVM up to ~27 times at up to `cap` gas, so it gives
+/// up once `timeout` has passed.
 pub(crate) fn estimate(
     executor: &dyn Executor,
     state: &dyn StateView,
     env: &BlockEnv,
     mut request: CallRequest,
     cap: u64,
+    timeout: Duration,
 ) -> RpcResult<u64> {
-    let mut run = |gas: u64| -> Result<CallResult, ExecutionError> {
+    let started = Instant::now();
+    let mut runs = 0u32;
+    let mut run = |gas: u64| -> RpcResult<Result<CallResult, ExecutionError>> {
+        if runs > 0 && started.elapsed() > timeout {
+            return Err(server_error(format!(
+                "execution aborted (timeout = {}s)",
+                timeout.as_secs()
+            )));
+        }
+        runs = runs.saturating_add(1);
         request.gas_limit = Some(gas);
-        executor.call(state, env, &request)
+        Ok(executor.call(state, env, &request))
     };
-    let first = run(cap).map_err(execution)?;
+    let first = run(cap)?.map_err(execution)?;
     if !first.success {
         if first.output.is_empty() {
             return Err(server_error(format!(
@@ -766,7 +892,7 @@ pub(crate) fn estimate(
     let mut lo = first.gas_used.saturating_sub(1).min(hi.saturating_sub(1));
     let guess = first.gas_used.saturating_add(CALL_STIPEND).saturating_mul(64) / 63;
     if guess > lo && guess < hi {
-        if succeeds(run(guess))? {
+        if succeeds(run(guess)?)? {
             hi = guess;
         } else {
             lo = guess;
@@ -774,7 +900,7 @@ pub(crate) fn estimate(
     }
     while lo.saturating_add(1) < hi {
         let mid = lo.saturating_add(hi.saturating_sub(lo) / 2);
-        if succeeds(run(mid))? {
+        if succeeds(run(mid)?)? {
             hi = mid;
         } else {
             lo = mid;
@@ -822,4 +948,111 @@ pub(crate) fn artex_get_certificate(
         }
     };
     Ok(ctx.storage.certificate(number).map_err(storage)?.map(|c| RpcCertificate::new(&c)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloy_primitives::{Address, Bytes};
+    use artex_interfaces::{AccountInfo, ExecutionOutcome, StorageError};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct NoState;
+
+    impl StateView for NoState {
+        fn account(&self, _: &Address) -> Result<Option<AccountInfo>, StorageError> {
+            Ok(None)
+        }
+        fn storage(&self, _: &Address, _: &U256) -> Result<U256, StorageError> {
+            Ok(U256::ZERO)
+        }
+        fn code(&self, _: &B256) -> Result<Option<Bytes>, StorageError> {
+            Ok(None)
+        }
+        fn public_key(&self, _: &Address) -> Result<Option<artex_crypto::PublicKey>, StorageError> {
+            Ok(None)
+        }
+        fn state_root(&self) -> B256 {
+            B256::ZERO
+        }
+    }
+
+    /// Succeeds with at least 50 000 gas and reports 21 000 used.
+    #[derive(Default)]
+    struct Counter {
+        calls: AtomicUsize,
+    }
+
+    impl Executor for Counter {
+        fn execute(
+            &self,
+            _: &dyn StateView,
+            _: &BlockEnv,
+            _: &[SignedTransaction],
+            _: bool,
+        ) -> Result<ExecutionOutcome, ExecutionError> {
+            Err(ExecutionError::Internal("unused".into()))
+        }
+        fn validate_transaction(
+            &self,
+            _: &dyn StateView,
+            _: &SignedTransaction,
+            _: u64,
+        ) -> Result<(), ExecutionError> {
+            Err(ExecutionError::Internal("unused".into()))
+        }
+        fn call(
+            &self,
+            _: &dyn StateView,
+            _: &BlockEnv,
+            request: &CallRequest,
+        ) -> Result<CallResult, ExecutionError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(CallResult {
+                success: request.gas_limit.unwrap_or(0) >= 50_000,
+                output: Bytes::new(),
+                gas_used: 21_000,
+                logs: vec![],
+            })
+        }
+    }
+
+    fn env() -> BlockEnv {
+        BlockEnv {
+            chain_id: 1,
+            number: 1,
+            timestamp_ms: 0,
+            proposer: Address::ZERO,
+            gas_limit: 30_000_000,
+            base_fee_per_gas: 1,
+        }
+    }
+
+    fn request() -> CallRequest {
+        CallRequest {
+            from: None,
+            to: TxKind::Call(Address::ZERO),
+            value: U256::ZERO,
+            input: Bytes::new(),
+            gas_limit: None,
+            gas_price: None,
+        }
+    }
+
+    #[test]
+    fn estimate_finds_the_smallest_limit() {
+        let ex = Counter::default();
+        let gas = estimate(&ex, &NoState, &env(), request(), 30_000_000, QUERY_TIMEOUT).unwrap();
+        assert_eq!(gas, 50_000);
+        assert!(ex.calls.load(Ordering::SeqCst) <= 30);
+    }
+
+    #[test]
+    fn estimate_gives_up_after_its_time_budget() {
+        let ex = Counter::default();
+        let err =
+            estimate(&ex, &NoState, &env(), request(), 30_000_000, Duration::ZERO).unwrap_err();
+        assert!(err.message().contains("timeout"), "{}", err.message());
+        assert_eq!(ex.calls.load(Ordering::SeqCst), 1, "only the first run");
+    }
 }

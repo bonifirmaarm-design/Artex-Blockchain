@@ -377,6 +377,20 @@ impl Inner {
         self.senders.values().fold(0usize, |acc, q| acc.saturating_add(q.queued_len()))
     }
 
+    /// One past the last consecutive nonce pooled from the account nonce, or
+    /// `None` if the sender has no executable transaction here.
+    pub(crate) fn pending_nonce(&self, sender: &Address) -> Option<u64> {
+        let queue = self.senders.get(sender)?;
+        let mut next = queue.nonce;
+        for n in queue.txs.range(queue.nonce..).map(|(n, _)| *n) {
+            if n != next {
+                break;
+            }
+            next = next.checked_add(1)?;
+        }
+        (next != queue.nonce).then_some(next)
+    }
+
     pub(crate) fn content_of(&self, sender: &Address) -> SenderContent {
         let mut content = SenderContent::default();
         let Some(queue) = self.senders.get(sender) else {

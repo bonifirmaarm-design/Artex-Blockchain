@@ -229,6 +229,12 @@ fn commit_transfer_block() {
     assert!(s.receipt(&txh).unwrap().unwrap().success);
     assert!(s.transaction(&B256::repeat_byte(9)).unwrap().is_none());
     assert!(s.receipt(&B256::repeat_byte(9)).unwrap().is_none());
+
+    // Whole-block receipts in one read; genesis has an empty list.
+    let all = s.block_receipts(1).unwrap().unwrap();
+    assert_eq!(all, vec![s.receipt(&txh).unwrap().unwrap()]);
+    assert_eq!(s.block_receipts(0).unwrap(), Some(vec![]));
+    assert_eq!(s.block_receipts(2).unwrap(), None);
 }
 
 #[test]

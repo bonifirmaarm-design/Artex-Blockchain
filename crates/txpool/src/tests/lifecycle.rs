@@ -30,6 +30,21 @@ fn filling_a_gap_promotes_queued_transactions() {
 }
 
 #[test]
+fn pending_nonce_counts_only_consecutive_transactions() {
+    let env = pool();
+    let a = addr(1);
+    assert_eq!(env.pool.pending_nonce(&a), None);
+    admit(&env, unsigned(a, body(1, 1)));
+    assert_eq!(env.pool.pending_nonce(&a), None, "a gapped transaction is not executable");
+    admit(&env, unsigned(a, body(0, 1)));
+    admit(&env, unsigned(a, body(3, 1)));
+    assert_eq!(env.pool.pending_nonce(&a), Some(2));
+    let picked = env.pool.select(BASE_FEE, u64::MAX, usize::MAX);
+    env.commit(&picked[..2]);
+    assert_eq!(env.pool.pending_nonce(&a), None, "nonce 3 still waits for 2");
+}
+
+#[test]
 fn block_removes_included_transactions() {
     let env = pool();
     let (a, b) = (addr(1), addr(2));

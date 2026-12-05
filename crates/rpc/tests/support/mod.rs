@@ -23,7 +23,7 @@ use artex_storage::Store;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -56,6 +56,12 @@ pub fn reverter() -> Address {
 pub fn hungry() -> Address {
     Address::repeat_byte(0x99)
 }
+/// The mock executor spends [`SLOW_CALL`] on every call to this address, like
+/// a contract that burns the whole gas cap.
+pub fn slow() -> Address {
+    Address::repeat_byte(0x5e)
+}
+pub const SLOW_CALL: Duration = Duration::from_millis(50);
 pub fn topic(n: u8) -> B256 {
     B256::repeat_byte(n)
 }
@@ -243,6 +249,8 @@ pub struct Counting {
     pub inner: Arc<Store>,
     pub block_reads: AtomicUsize,
     pub receipt_reads: AtomicUsize,
+    /// Extra time every block read takes (a slow disk, a huge block).
+    pub block_delay_ms: AtomicU64,
 }
 
 impl Counting {
@@ -271,6 +279,10 @@ impl BlockStore for Counting {
     }
     fn block_by_number(&self, number: BlockNumber) -> Result<Option<Block>, StorageError> {
         self.block_reads.fetch_add(1, Ordering::SeqCst);
+        let delay = self.block_delay_ms.load(Ordering::SeqCst);
+        if delay > 0 {
+            std::thread::sleep(Duration::from_millis(delay));
+        }
         self.inner.block_by_number(number)
     }
     fn certificate(&self, number: BlockNumber) -> Result<Option<CommitCertificate>, StorageError> {
@@ -285,6 +297,11 @@ impl BlockStore for Counting {
     fn receipt(&self, hash: &TxHash) -> Result<Option<Receipt>, StorageError> {
         self.receipt_reads.fetch_add(1, Ordering::SeqCst);
         self.inner.receipt(hash)
+    }
+    /// Counted as one receipt read: it is one storage read.
+    fn block_receipts(&self, number: BlockNumber) -> Result<Option<Vec<Receipt>>, StorageError> {
+        self.receipt_reads.fetch_add(1, Ordering::SeqCst);
+        self.inner.block_receipts(number)
     }
 }
 
@@ -340,6 +357,10 @@ impl TxPool for MockPool {
     fn len(&self) -> usize {
         self.txs.lock().unwrap().len()
     }
+    fn pending_nonce(&self, sender: &Address) -> Option<u64> {
+        let txs = self.txs.lock().unwrap();
+        txs.values().filter(|t| t.from == *sender).map(|t| t.tx.nonce + 1).max()
+    }
 }
 
 /// ABI encoding of `Error(string)`.
@@ -358,11 +379,16 @@ pub fn error_string(reason: &str) -> Vec<u8> {
 /// * [`hungry`]: succeeds only with a gas limit of at least 60 000, then
 ///   reports 45 000 used (as if refunds applied); below 21 000 it is an
 ///   invalid transaction.
+/// * [`slow`]: blocks the calling thread for [`SLOW_CALL`], then succeeds.
 /// * anything else: needs `21 000 + 16 * input bytes` and returns
 ///   `block number (8 bytes) || balance of from (32 bytes) || input`.
 #[derive(Default)]
 pub struct MockExecutor {
     pub calls: AtomicUsize,
+    /// Calls running right now.
+    pub running: AtomicUsize,
+    /// Most calls ever seen running at the same time.
+    pub max_running: AtomicUsize,
 }
 
 impl Executor for MockExecutor {
@@ -396,6 +422,18 @@ impl Executor for MockExecutor {
         let fail =
             |gas_used| CallResult { success: false, output: Bytes::new(), gas_used, logs: vec![] };
         match request.to {
+            TxKind::Call(a) if a == slow() => {
+                let now = self.running.fetch_add(1, Ordering::SeqCst) + 1;
+                self.max_running.fetch_max(now, Ordering::SeqCst);
+                std::thread::sleep(SLOW_CALL);
+                self.running.fetch_sub(1, Ordering::SeqCst);
+                Ok(CallResult {
+                    success: true,
+                    output: Bytes::new(),
+                    gas_used: 21_000,
+                    logs: vec![],
+                })
+            }
             TxKind::Call(a) if a == reverter() => Ok(CallResult {
                 success: false,
                 output: error_string("nope").into(),
@@ -458,6 +496,7 @@ pub async fn start_with(configure: impl FnOnce(&mut RpcConfig)) -> Harness {
         inner: Arc::clone(&chain.store),
         block_reads: AtomicUsize::new(0),
         receipt_reads: AtomicUsize::new(0),
+        block_delay_ms: AtomicU64::new(0),
     });
     let pool = Arc::new(MockPool::default());
     let executor = Arc::new(MockExecutor::default());
