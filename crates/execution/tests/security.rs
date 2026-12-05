@@ -73,18 +73,12 @@ fn max_cost_overflowing_u128_is_refused_by_the_pool_like_by_the_evm() {
     assert!(why.contains("maximum cost overflows"), "{why}");
 }
 
-/// The `public_key` field of a transaction is not covered by its signature.
-/// Anyone relaying a transaction (or the proposer including it) can attach
-/// the sender's already registered public key: the transaction stays valid,
-/// its hash changes (wallets and explorers tracking the original hash never
-/// see it mined) and the sender pays for 1952 extra key bytes (31 232 gas)
-/// as long as the gas limit has that much headroom.
-///
-/// Fixing it needs a primitives change (sign over the key, or hash without
-/// it) and a matching change in the pool, which relies on attaching pending
-/// keys to probe copies; see the audit report.
+/// Regression (audit): the `public_key` field used to be outside the
+/// signature, so anyone relaying a transaction could attach the sender's
+/// registered key, changing its hash and charging the sender for 1952 key
+/// bytes. The signature now covers the whole envelope, so the relayed copy
+/// no longer verifies.
 #[test]
-#[ignore = "known issue: the attached public key is not signed (needs a primitives change)"]
 fn third_party_cannot_attach_the_registered_key_to_a_transaction() {
     let a = alice();
     let mut state = MemState::funded(&[(a.address(), coins(10))]);
