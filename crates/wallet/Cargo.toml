@@ -7,15 +7,26 @@ rust-version.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[lib]
+name = "artex_wallet"
+path = "src/lib.rs"
+
 [[bin]]
 name = "artex-wallet"
 path = "src/main.rs"
 
 [dependencies]
 artex-crypto.workspace = true
+artex-primitives.workspace = true
 clap.workspace = true
 hex.workspace = true
+thiserror.workspace = true
 zeroize.workspace = true
+serde_json = "1.0.145"
+ureq = { version = "3.5.2", default-features = false, features = ["rustls"] }
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [lints]
 workspace = true

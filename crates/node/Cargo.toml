@@ -7,6 +7,10 @@ rust-version.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[lib]
+name = "artex_node"
+path = "src/lib.rs"
+
 [[bin]]
 name = "artex-node"
 path = "src/main.rs"
@@ -15,7 +19,26 @@ path = "src/main.rs"
 artex-crypto.workspace = true
 artex-primitives.workspace = true
 artex-interfaces.workspace = true
+artex-storage = { path = "../storage" }
+artex-execution = { path = "../execution" }
+artex-txpool = { path = "../txpool" }
+artex-network = { path = "../network" }
+artex-rpc = { path = "../rpc" }
+alloy-rlp.workspace = true
 clap.workspace = true
+hex.workspace = true
+thiserror.workspace = true
+zeroize.workspace = true
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.145"
+toml = "1.2.3"
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "signal", "time", "sync", "net"] }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt"] }
+
+[dev-dependencies]
+artex-wallet = { path = "../wallet" }
+tempfile.workspace = true
 
 [lints]
 workspace = true
