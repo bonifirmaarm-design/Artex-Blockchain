@@ -7,6 +7,7 @@ use crate::dev::{DevOptions, dev_genesis, dev_validator_key};
 use crate::{Node, SoloProducer};
 use artex_crypto::Keypair;
 use artex_primitives::{CommitSignature, Genesis};
+use std::time::Duration;
 
 fn status() -> Status {
     Status { genesis_hash: B256::repeat_byte(1), head: 7, head_hash: B256::repeat_byte(2) }
@@ -163,4 +164,176 @@ fn foreign_status_is_ignored() {
     // Garbage from the same peer gets it ignored.
     sync.on_message(peer, Bytes::from_static(&[0xff, 0x01]));
     assert_eq!(sync.best_peer_head(), None);
+}
+
+/// Records sync messages sent to each peer.
+#[derive(Default)]
+struct Recorder {
+    sent: Mutex<Vec<(PeerId, SyncMessage)>>,
+}
+
+impl Recorder {
+    fn requests(&self) -> Vec<(PeerId, GetBlocks)> {
+        lock(&self.sent)
+            .iter()
+            .filter_map(|(p, m)| match m {
+                SyncMessage::GetBlocks(g) => Some((*p, *g)),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+impl artex_interfaces::Network for Recorder {
+    fn broadcast(&self, _: Topic, _: Bytes) -> Result<(), artex_interfaces::NetworkError> {
+        Ok(())
+    }
+    fn send(
+        &self,
+        peer: PeerId,
+        _: Topic,
+        payload: Bytes,
+    ) -> Result<(), artex_interfaces::NetworkError> {
+        lock(&self.sent).push((peer, SyncMessage::decode(&payload).unwrap()));
+        Ok(())
+    }
+    fn peers(&self) -> Vec<PeerId> {
+        Vec::new()
+    }
+    fn local_peer_id(&self) -> PeerId {
+        PeerId(B256::ZERO)
+    }
+}
+
+fn recorded_manager(
+    node: &Node,
+    rt: &tokio::runtime::Runtime,
+) -> (Arc<SyncManager>, Arc<Recorder>) {
+    let slot = Arc::new(NetworkSlot::default());
+    let recorder = Arc::new(Recorder::default());
+    slot.set(&recorder);
+    let sync =
+        SyncManager::new(Arc::clone(&node.app), node.genesis_hash, slot, rt.handle().clone());
+    (sync, recorder)
+}
+
+/// Run the runtime until `check` holds (blocking imports finish).
+fn settle(rt: &tokio::runtime::Runtime, mut check: impl FnMut() -> bool) {
+    rt.block_on(async {
+        for _ in 0..500 {
+            if check() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("timed out");
+    });
+}
+
+/// PoC: a peer that claims an enormous head and answers every request with
+/// a block we already have was never penalised (the import counted 0 new
+/// blocks, which was not an error) and, having the highest head, was asked
+/// again and again: honest peers were never asked and the node never
+/// synced.
+#[test]
+fn a_lying_peer_with_stale_answers_cannot_monopolise_sync() {
+    let rt = runtime();
+    let genesis = dev_genesis(&DevOptions::default()).unwrap();
+    let source = chain(&genesis, 3);
+    let target = Node::in_memory(genesis).unwrap();
+    let (sync, net) = recorded_manager(&target, &rt);
+    assert_eq!(sync.import(&certified(&source, 1, 1)).unwrap(), 1);
+
+    let liar = PeerId(B256::repeat_byte(0xee));
+    let honest = PeerId(B256::repeat_byte(0x11));
+    let status = |head| {
+        SyncMessage::Status(Status {
+            genesis_hash: target.genesis_hash,
+            head,
+            head_hash: B256::ZERO,
+        })
+    };
+    sync.on_message(liar, Bytes::from(status(u64::MAX).encode()));
+    sync.on_message(honest, Bytes::from(status(3).encode()));
+    let stale = Bytes::from(SyncMessage::Blocks(certified(&source, 1, 1)).encode());
+    for round in 0..5 {
+        let (asked, _) = *net.requests().last().unwrap();
+        if asked == honest {
+            break;
+        }
+        assert_eq!(asked, liar, "round {round}");
+        let before = net.requests().len();
+        sync.on_message(liar, stale.clone());
+        settle(&rt, || net.requests().len() > before);
+    }
+    let (asked, req) = *net.requests().last().unwrap();
+    assert_eq!(asked, honest, "the honest peer must eventually be asked");
+    assert_eq!(req.from, 2);
+    let blocks = Bytes::from(SyncMessage::Blocks(certified(&source, 2, 10)).encode());
+    sync.on_message(honest, blocks);
+    settle(&rt, || target.storage.head().unwrap().number == 3);
+}
+
+/// PoC: three peers claiming the highest head that never answer and
+/// re-announce themselves as soon as their penalty ends kept every request
+/// to themselves (the highest head always won), so the honest peer was
+/// never asked. Peers are now asked in turn.
+#[test]
+fn silent_peers_cannot_starve_an_honest_one() {
+    let rt = runtime();
+    let genesis = dev_genesis(&DevOptions::default()).unwrap();
+    let source = chain(&genesis, 3);
+    let target = Node::in_memory(genesis).unwrap();
+    let (sync, net) = recorded_manager(&target, &rt);
+    let status = |head| {
+        let status = Status { genesis_hash: target.genesis_hash, head, head_hash: B256::ZERO };
+        Bytes::from(SyncMessage::Status(status).encode())
+    };
+    let liars: Vec<PeerId> = (0..3u8).map(|i| PeerId(B256::repeat_byte(0xe0 + i))).collect();
+    let honest = PeerId(B256::repeat_byte(0x11));
+    for liar in &liars {
+        sync.on_message(*liar, status(u64::MAX));
+    }
+    sync.on_message(honest, status(3));
+
+    let mut asked = Vec::new();
+    for _ in 0..8 {
+        let (peer, _) = *net.requests().last().unwrap();
+        asked.push(peer);
+        if peer == honest {
+            break;
+        }
+        // The liar stays silent until the request times out,
+        let past = Instant::now().checked_sub(REQUEST_TIMEOUT + Duration::from_secs(1)).unwrap();
+        lock(&sync.state).in_flight.as_mut().unwrap().sent = past;
+        sync.tick();
+        // and announces itself again the moment its penalty ends.
+        lock(&sync.state).penalized.remove(&peer);
+        sync.on_message(peer, status(u64::MAX));
+    }
+    assert_eq!(asked.last(), Some(&honest), "asked {asked:?}");
+    assert!(asked.len() <= liars.len() + 1, "asked {asked:?}");
+    sync.on_message(honest, Bytes::from(SyncMessage::Blocks(certified(&source, 1, 10)).encode()));
+    settle(&rt, || target.storage.head().unwrap().number == 3);
+}
+
+/// A response must answer the request: blocks other than `from, from + 1,
+/// ...` are refused (and the peer penalised), even when they are valid.
+#[test]
+fn responses_must_start_at_the_requested_height() {
+    let rt = runtime();
+    let genesis = dev_genesis(&DevOptions::default()).unwrap();
+    let source = chain(&genesis, 4);
+    let target = Node::in_memory(genesis).unwrap();
+    let sync = manager(&target, &rt);
+    let blocks = certified(&source, 1, 10);
+    assert!(sync.import_response(2, &blocks).unwrap_err().contains("requested 2"));
+    let gapped = vec![blocks[0].clone(), blocks[2].clone()];
+    assert!(sync.import_response(1, &gapped).unwrap_err().contains("follows block 1"));
+    assert!(sync.import_response(1, &[]).is_err());
+    assert_eq!(target.storage.head().unwrap().number, 0);
+    assert_eq!(sync.import_response(1, &blocks[..2]).unwrap(), 2);
+    // Blocks we already have are a stale answer to a request for block 3.
+    assert!(sync.import_response(3, &blocks[..2]).is_err());
+    assert_eq!(sync.import_response(3, &blocks[2..]).unwrap(), 2);
 }

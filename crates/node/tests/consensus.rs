@@ -1,17 +1,23 @@
 //! Four validators running BFT consensus over the real network on
 //! 127.0.0.1: agreement, transaction inclusion, and liveness with one
-//! validator down (plus its recovery after a restart).
+//! validator down (plus its recovery after a restart); and a validator
+//! that survives a relayed `Decision` whose proposer signature was replaced.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::arithmetic_side_effects)]
 
 mod support;
 
-use artex_crypto::Keypair;
-use artex_interfaces::TxPool;
-use artex_node::RunningNode;
-use artex_primitives::{Address, Genesis, U256};
+use artex_consensus::{ConsensusMessage, Decision};
+use artex_crypto::{Domain, Keypair};
+use artex_interfaces::{
+    Application, Network, NetworkHandler, PeerId, ProposalContext, Topic, TxPool,
+};
+use artex_network::{NetworkConfig, NetworkService};
+use artex_node::{Node, RunningNode};
+use artex_primitives::{Address, Bytes, CommitCertificate, CommitSignature, Genesis, U256};
 use std::net::SocketAddr;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 use support::*;
 use tempfile::TempDir;
@@ -133,4 +139,80 @@ async fn three_of_four_validators_keep_producing() {
     for n in nodes {
         n.shutdown().await;
     }
+}
+
+/// A network peer that only sends.
+struct Silent;
+
+impl NetworkHandler for Silent {
+    fn on_message(&self, _: PeerId, _: Topic, _: Bytes) {}
+    fn on_peer_connected(&self, _: PeerId) {}
+    fn on_peer_disconnected(&self, _: PeerId) {}
+}
+
+/// PoC: the block hash (what a commit certificate signs) does not cover the
+/// proposer signature. Any peer (not even a validator) could take a decided
+/// block, replace its proposer signature and send it as a `Decision` to a
+/// validator that had not decided the height yet: `NodeApp::commit`
+/// rejected the signature, and the consensus engine halts on a failed
+/// commit (`artex-node run` then exits). The validator now commits the
+/// decided block and keeps running.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_relayed_decision_with_a_replaced_signature_does_not_halt_a_validator() {
+    init_logging();
+    let keys = validator_keys(4);
+    let genesis = genesis(&keys);
+    let dir = tempfile::tempdir().unwrap();
+    // Only validator 3 runs: without a quorum it stays at height 1.
+    let v = start_validator(&genesis, dir.path(), 3, vec![]).await;
+
+    // Block 1 as the other three validators decided it, with their
+    // certificate.
+    let other = Node::in_memory(genesis.clone()).unwrap();
+    let proposer = &keys[0];
+    let ctx = ProposalContext {
+        height: 1,
+        timestamp_ms: artex_node::unix_time_ms(),
+        proposer: proposer.address(),
+    };
+    let block = other.app.propose(ctx).unwrap().seal(proposer).unwrap();
+    let set = genesis.validate().unwrap();
+    let mut certificate =
+        CommitCertificate { height: 1, round: 0, block_hash: block.hash(), signatures: vec![] };
+    let vote = certificate.vote(CHAIN_ID);
+    for key in &keys[..3] {
+        certificate.signatures.push(CommitSignature {
+            validator_index: set.index_of(&key.address()).unwrap(),
+            signature: vote.sign(key).unwrap(),
+        });
+    }
+    certificate.signatures.sort_by_key(|s| s.validator_index);
+
+    // A relaying peer replaces the proposer signature.
+    let mut forged = block.clone();
+    forged.signature = keys[1].sign(Domain::BlockProposal, block.hash().as_slice()).unwrap();
+    assert_eq!(forged.hash(), block.hash());
+
+    let mut config = NetworkConfig::new("127.0.0.1:0".parse().unwrap(), CHAIN_ID);
+    config.bootstrap_peers = vec![v.p2p_addr().unwrap()];
+    let relay = NetworkService::start(config, Keypair::from_seed(&[0x5e; 32]), Arc::new(Silent))
+        .await
+        .unwrap();
+    let target = v.peer_id().unwrap();
+    wait_until("the relay connected", TIMEOUT, || relay.peers().contains(&target)).await;
+    let decision = ConsensusMessage::Decision(Box::new(Decision { block: forged, certificate }));
+    relay.send(target, Topic::Consensus, Bytes::from(decision.encode())).unwrap();
+
+    let engine = v.consensus().unwrap().clone();
+    wait_until("block 1 committed (or the engine halted)", TIMEOUT, || {
+        head(&v) >= 1 || engine.status().halted.is_some()
+    })
+    .await;
+    assert_eq!(engine.status().halted, None, "the validator's consensus halted");
+    assert_eq!(hash_at(&v, 1), Some(block.hash()));
+    // The engine moved on to height 2.
+    wait_until("height 2", TIMEOUT, || engine.height() >= 2).await;
+
+    relay.shutdown().await;
+    v.shutdown().await;
 }

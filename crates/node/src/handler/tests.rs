@@ -220,3 +220,82 @@ fn halted_engine_sink_drops_messages() {
     sink.on_message(PeerId(B256::ZERO), Bytes::from_static(&[0xff; 64]));
     sink.on_message(PeerId(B256::ZERO), Bytes::new());
 }
+
+/// A pool whose validation is stuck until released.
+#[derive(Default)]
+struct StuckPool {
+    released: Mutex<bool>,
+    wake: std::sync::Condvar,
+}
+
+impl StuckPool {
+    fn release(&self) {
+        *self.released.lock().unwrap() = true;
+        self.wake.notify_all();
+    }
+}
+
+impl TxPool for StuckPool {
+    fn insert(&self, _: SignedTransaction) -> Result<TxHash, PoolError> {
+        let mut released = self.released.lock().unwrap();
+        while !*released {
+            released = self.wake.wait(released).unwrap();
+        }
+        Err(PoolError::AlreadyKnown)
+    }
+    fn select(&self, _: u64, _: u64, _: usize) -> Vec<SignedTransaction> {
+        Vec::new()
+    }
+    fn on_block_committed(&self, _: &Block) {}
+    fn get(&self, _: &TxHash) -> Option<SignedTransaction> {
+        None
+    }
+    fn len(&self) -> usize {
+        0
+    }
+}
+
+/// PoC: the queue of gossiped transactions waiting for validation was
+/// bounded only by count (4096), not by size. Peers flooding large
+/// transactions while validation lags filled it with up to 4096 × 128 KiB
+/// of payload plus a decoded copy of each (about 1 GiB). It is now also
+/// bounded in bytes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn queued_gossip_is_bounded_in_bytes() {
+    let s = setup(1);
+    let pool = Arc::new(StuckPool::default());
+    let (_stop, stop_rx) = watch::channel(false);
+    let handler = NodeHandler::new(
+        Arc::clone(&pool) as Arc<dyn TxPool>,
+        Arc::clone(&s.node.network),
+        Arc::clone(s.handler.sync()),
+        &tokio::runtime::Handle::current(),
+        stop_rx,
+    );
+    let big = Transaction {
+        chain_id: crate::dev::DEV_CHAIN_ID,
+        nonce: 0,
+        max_priority_fee_per_gas: 1,
+        max_fee_per_gas: 10_000_000_000,
+        gas_limit: 10_000_000,
+        to: TxKind::Call(Address::repeat_byte(1)),
+        value: U256::ZERO,
+        input: Bytes::from(vec![0xab; 100 * 1024]),
+    }
+    .sign(&dev_account_key(0), true)
+    .unwrap();
+    let payload = Bytes::from(big.encode_bytes());
+    let peer = s.network.peers[0];
+    for _ in 0..500 {
+        handler.on_message(peer, Topic::Transactions, payload.clone());
+    }
+    let queued = handler.txs.max_capacity() - handler.txs.capacity();
+    // Unblock validation before asserting, or the runtime never shuts down.
+    pool.release();
+    for worker in handler.take_workers() {
+        worker.abort();
+    }
+    let bytes = queued * payload.len();
+    assert!(bytes <= 32 * 1024 * 1024, "{queued} transactions ({bytes} bytes) queued");
+    assert!(queued > 0);
+}

@@ -37,6 +37,11 @@ struct TxOptions {
     /// Nonce (default: next nonce from the node).
     #[arg(long)]
     nonce: Option<u64>,
+    /// Refuse to sign unless the node reports this chain id (recommended:
+    /// a wrong or malicious RPC endpoint could otherwise get a transaction
+    /// valid on another network).
+    #[arg(long)]
+    chain_id: Option<u64>,
     /// Do not wait for the receipt.
     #[arg(long)]
     no_wait: bool,
@@ -219,6 +224,7 @@ fn request(value: &str, opts: &TxOptions) -> Result<TxRequest, WalletError> {
         max_fee_per_gas: opts.max_fee.as_deref().map(parse_gwei).transpose()?,
         max_priority_fee_per_gas: opts.tip.as_deref().map(parse_gwei).transpose()?,
         nonce: opts.nonce,
+        chain_id: opts.chain_id,
         ..TxRequest::default()
     })
 }

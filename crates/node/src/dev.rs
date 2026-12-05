@@ -37,6 +37,45 @@ pub fn dev_account_key(index: u32) -> Keypair {
     Keypair::from_seed(&keccak256(&buf).0)
 }
 
+/// Refuse the public dev keys on a node that joins a network: the dev
+/// validator's seed is published, so anyone could sign blocks and votes as
+/// it. `validators` is the genesis set, `validator_key` the node's key.
+/// Funded dev accounts are only warned about (their coins are anyone's).
+pub fn refuse_dev_keys(
+    genesis: &Genesis,
+    validator_key: Option<&Keypair>,
+) -> Result<(), NodeError> {
+    let dev = dev_validator_key();
+    if genesis.validators.iter().any(|v| v.public_key == dev.public_key()) {
+        return Err(NodeError::Config(format!(
+            "the genesis makes the public dev validator {} a validator: anyone can sign for it; \
+             dev chains run with `artex-node dev` only",
+            dev.address()
+        )));
+    }
+    if validator_key.is_some_and(|k| k.address() == dev.address()) {
+        return Err(NodeError::Config(
+            "the validator key is the public dev validator key; dev keys are for `artex-node dev` \
+             only"
+                .into(),
+        ));
+    }
+    let funded: Vec<Address> = (0..DEV_ACCOUNTS_CHECKED)
+        .map(|i| dev_account_key(i).address())
+        .filter(|a| genesis.accounts.iter().any(|g| g.address == *a))
+        .collect();
+    if !funded.is_empty() {
+        tracing::warn!(
+            accounts = ?funded,
+            "the genesis funds public dev accounts: anyone can spend their coins"
+        );
+    }
+    Ok(())
+}
+
+/// How many dev accounts [`refuse_dev_keys`] looks for in a genesis.
+const DEV_ACCOUNTS_CHECKED: u32 = 16;
+
 /// Options of `artex-node dev`.
 #[derive(Debug, Clone)]
 pub struct DevOptions {

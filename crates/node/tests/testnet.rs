@@ -3,8 +3,9 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::arithmetic_side_effects)]
 
-use artex_node::config::{GenesisFile, NodeConfig};
+use artex_node::config::{GenesisFile, NodeConfig, P2pConfig, RpcSection};
 use artex_node::consensus::WAL_DIR_NAME;
+use artex_node::dev::{DevOptions, dev_genesis, dev_validator_key};
 use artex_node::keys;
 use artex_node::node::run_from_config;
 use artex_node::testnet::{self, TestnetOptions};
@@ -136,4 +137,52 @@ async fn generated_single_validator_node_runs_and_restarts() {
     }
     assert!(running.node.storage.certificate(head + 1).unwrap().is_some());
     running.shutdown().await;
+}
+
+/// PoC: `run` accepted the public, deterministic dev validator key and a
+/// genesis whose validator set is the dev validator (e.g. the genesis saved
+/// by `artex-node dev --data-dir`), so a "real" network could be started
+/// with a validator anyone can sign for. Both are refused now.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn run_refuses_the_public_dev_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let dev_genesis_path = dir.path().join("dev-genesis.json");
+    GenesisFile::from_genesis(&dev_genesis(&DevOptions::default()).unwrap())
+        .save(&dev_genesis_path)
+        .unwrap();
+    let dev_key_path = dir.path().join("dev.key");
+    keys::write_key(&dev_key_path, &dev_validator_key()).unwrap();
+
+    // A regular testnet genesis, for the key-only case.
+    let mut opts = TestnetOptions::new(1, dir.path().join("net"));
+    opts.p2p_port = 0;
+    opts.rpc_port = 0;
+    testnet::generate(&opts).unwrap();
+    let net_genesis = dir.path().join("net/genesis.json");
+
+    let config =
+        |name: &str, genesis: &std::path::Path, key: Option<&std::path::Path>| NodeConfig {
+            data_dir: dir.path().join(name),
+            genesis: genesis.to_path_buf(),
+            validator_key: key.map(std::path::Path::to_path_buf),
+            p2p: P2pConfig { listen: "127.0.0.1:0".parse().unwrap(), ..P2pConfig::default() },
+            rpc: RpcSection { enabled: false, ..RpcSection::default() },
+            consensus: Default::default(),
+        };
+    for (name, genesis, key) in [
+        ("dev-validator", dev_genesis_path.as_path(), Some(dev_key_path.as_path())),
+        ("dev-genesis", dev_genesis_path.as_path(), None),
+        ("dev-key", net_genesis.as_path(), Some(dev_key_path.as_path())),
+    ] {
+        match run_from_config(&config(name, genesis, key)).await {
+            Ok(running) => {
+                running.shutdown().await;
+                panic!("{name}: `run` accepted the public dev keys");
+            }
+            Err(e) => assert!(e.to_string().contains("dev"), "{name}: {e}"),
+        }
+    }
+    // The generated (non-dev) testnet node still starts.
+    let ok = config("ok", &net_genesis, Some(&dir.path().join("net/node0/validator.key")));
+    run_from_config(&ok).await.unwrap().shutdown().await;
 }

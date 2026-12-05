@@ -494,3 +494,63 @@ fn a_proposal_over_the_limits_is_trimmed() {
     assert_eq!(f.executions.load(Ordering::SeqCst), 3);
     fixture(1).app.verify(&block).unwrap();
 }
+
+/// A copy of `block` whose proposer signature a relaying peer replaced
+/// (here by a valid signature of another validator over the same header).
+/// The block hash, which is what a commit certificate signs, is unchanged.
+fn resigned_by(block: &Block, key: &Keypair) -> Block {
+    let mut forged = block.clone();
+    forged.signature =
+        key.sign(artex_crypto::Domain::BlockProposal, block.hash().as_slice()).unwrap();
+    assert_eq!(forged.hash(), block.hash());
+    forged
+}
+
+/// PoC: the block hash does not cover the proposer signature, so anyone who
+/// relays a decided block (a consensus `Decision`, a sync response) can
+/// replace it while the certificate stays valid. `commit` of such a block
+/// on a node that had not verified it failed ("invalid proposer
+/// signature"), and the consensus engine halts when a commit fails: one
+/// forged `Decision` stopped a lagging validator. A certified block is final
+/// whatever its proposer signature says, so it now commits.
+#[test]
+fn a_certified_block_with_a_replaced_proposer_signature_still_commits() {
+    let a = fixture(4);
+    a.pool.insert(transfer(&a.user, 0, Address::repeat_byte(1), 5)).unwrap();
+    let block = a.propose_block();
+    let cert = a.quorum_certificate(&block);
+    let forged = resigned_by(&block, &a.validators[1]);
+    assert!(forged.verify_signature(&a.validators[0].public_key()).is_err());
+
+    let b = fixture(4);
+    b.app.commit(&forged, &cert).unwrap();
+    assert_eq!(b.head(), block.header);
+    assert_eq!(b.storage.latest_state().unwrap().state_root(), block.header.state_root);
+
+    // A node syncing from `b` accepts what `b` stored.
+    let stored = b.storage.block_by_number(1).unwrap().unwrap();
+    let c = fixture(4);
+    c.app.import_certified(&stored, &cert).unwrap();
+    assert_eq!(c.head(), block.header);
+
+    // Before finality the signature still matters.
+    let d = fixture(4);
+    expect_invalid(d.app.verify(&forged), "invalid proposer signature");
+}
+
+/// PoC: after verifying the genuine proposal, a node committing a relayed
+/// copy with a replaced signature stored the forged signature (the cached
+/// execution skipped every header check), so every node syncing from it
+/// rejected the block. The verified signature is stored instead.
+#[test]
+fn the_verified_proposer_signature_is_stored_not_a_relayed_one() {
+    let a = fixture(4);
+    a.pool.insert(transfer(&a.user, 0, Address::repeat_byte(1), 5)).unwrap();
+    let block = a.propose_block();
+    let cert = a.quorum_certificate(&block);
+    let b = fixture(4);
+    b.app.verify(&block).unwrap();
+    b.app.commit(&resigned_by(&block, &a.validators[2]), &cert).unwrap();
+    assert_eq!(b.executions.load(Ordering::SeqCst), 1, "the cached execution is reused");
+    assert_eq!(b.storage.block_by_number(1).unwrap().unwrap(), block);
+}

@@ -32,6 +32,11 @@ pub struct TxRequest {
     pub max_priority_fee_per_gas: Option<u128>,
     /// Nonce (default: `eth_getTransactionCount(from, "pending")`).
     pub nonce: Option<u64>,
+    /// Expected chain id. The wallet signs for the chain the node reports
+    /// (`eth_chainId`); with this set it refuses to sign for any other, so a
+    /// wrong or malicious endpoint cannot obtain a transaction that is valid
+    /// on another network (e.g. mainnet instead of a testnet).
+    pub chain_id: Option<u64>,
 }
 
 /// The parts of a receipt the wallet uses; `raw` is the full JSON.
@@ -81,6 +86,13 @@ pub fn prepare_transaction(
 ) -> Result<SignedTransaction, WalletError> {
     let from = key.address();
     let chain_id = client.chain_id()?;
+    if let Some(expected) = req.chain_id
+        && expected != chain_id
+    {
+        return Err(WalletError::response(format!(
+            "the node is on chain {chain_id}, not the expected chain {expected}; nothing was signed"
+        )));
+    }
     let nonce = match req.nonce {
         Some(n) => n,
         None => client.nonce(from)?,
@@ -176,6 +188,83 @@ pub fn wait_for_receipt(
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+
+    /// A JSON-RPC endpoint answering every method from a fixed table (an
+    /// endpoint that lies about the chain).
+    fn fake_node(answers: Vec<(&'static str, Value)>) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        len = v.trim().parse().unwrap();
+                    }
+                }
+                let mut body = vec![0; len];
+                reader.read_exact(&mut body).unwrap();
+                let request: Value = serde_json::from_slice(&body).unwrap();
+                let method = request["method"].as_str().unwrap();
+                let result = answers.iter().find(|(m, _)| *m == method).map(|(_, v)| v.clone());
+                let reply =
+                    json!({ "jsonrpc": "2.0", "id": request["id"], "result": result }).to_string();
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+                     content-length: {}\r\nconnection: close\r\n\r\n{reply}",
+                    reply.len()
+                )
+                .unwrap();
+            }
+        });
+        url
+    }
+
+    /// PoC: the wallet signed for whatever chain the endpoint reported, so a
+    /// wrong or malicious endpoint obtained a transaction valid on another
+    /// network (same key, nonce, recipient and value), ready to replay
+    /// there. `TxRequest::chain_id` (`--chain-id`) pins the network.
+    #[test]
+    fn a_pinned_chain_id_refuses_an_endpoint_on_another_chain() {
+        let url = fake_node(vec![
+            ("eth_chainId", json!("0x1")),
+            ("eth_getTransactionCount", json!("0x0")),
+            ("artex_getPublicKey", Value::Null),
+            (
+                "eth_getBlockByNumber",
+                json!({ "baseFeePerGas": "0x3b9aca00", "gasLimit": "0x1c9c380" }),
+            ),
+            ("eth_maxPriorityFeePerGas", json!("0x3b9aca00")),
+            ("eth_estimateGas", json!("0x5208")),
+        ]);
+        let client = RpcClient::new(url);
+        let key = Keypair::from_seed(&[7; 32]);
+        let req = TxRequest {
+            to: Some(Address::repeat_byte(1)),
+            value: U256::from(1u64),
+            ..TxRequest::default()
+        };
+        // Without a pin the wallet signs for the chain the endpoint names.
+        let signed = prepare_transaction(&client, &key, &req).unwrap();
+        assert_eq!(signed.tx.chain_id, 1);
+        let pinned = TxRequest { chain_id: Some(7777), ..req.clone() };
+        match prepare_transaction(&client, &key, &pinned) {
+            Err(WalletError::Response(m)) => assert!(m.contains("7777"), "{m}"),
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+        let matching = TxRequest { chain_id: Some(1), ..req };
+        assert_eq!(prepare_transaction(&client, &key, &matching).unwrap().tx.chain_id, 1);
+    }
 
     #[test]
     fn receipt_parsing() {

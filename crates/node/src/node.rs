@@ -255,10 +255,16 @@ impl RunningNode {
             }
         }
         // Blocking jobs already running (a block import, a proposal being
-        // built) still hold the storage; let them finish.
+        // built, a commit the consensus engine started before it stopped)
+        // still hold the storage, directly or through the application;
+        // let them finish. Once the network and the engine are gone, only
+        // `self.node` holds the application.
+        drop(self.sync.take());
         let now = tokio::time::Instant::now();
         let deadline = now.checked_add(TASK_SHUTDOWN_GRACE).unwrap_or(now);
-        while Arc::strong_count(&self.node.storage) > self.storage_refs {
+        while Arc::strong_count(&self.node.storage) > self.storage_refs
+            || Arc::strong_count(&self.node.app) > 1
+        {
             if tokio::time::Instant::now() >= deadline {
                 tracing::warn!("background jobs still hold the database after shutdown");
                 break;
@@ -303,6 +309,9 @@ pub async fn start(node: Node, opts: NodeOptions) -> Result<RunningNode, NodeErr
     let mut tasks = Vec::new();
     let chain_id = node.genesis.chain_id;
     let storage_refs = Arc::strong_count(&node.storage);
+    if opts.network.is_some() {
+        crate::dev::refuse_dev_keys(&node.genesis, opts.validator_key.as_ref())?;
+    }
     let validator = active_validator(&node, opts.validator_key.as_ref());
     if opts.network.is_some() && validator.is_some() && opts.wal_dir.is_none() {
         return Err(NodeError::Config("a validator needs a consensus WAL directory".into()));

@@ -12,12 +12,17 @@ use crate::consensus::NoConsensus;
 use crate::sync::SyncManager;
 use artex_interfaces::{Network, NetworkHandler, PeerId, PoolError, Topic, TxPool};
 use artex_primitives::{Address, Block, Bytes, MAX_TX_SIZE_BYTES, SignedTransaction, TxHash};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, PoisonError, RwLock, Weak};
 use tokio::sync::{Mutex as AsyncMutex, mpsc, watch};
 use tokio::task::JoinHandle;
 
 /// Gossiped transactions waiting for validation; more are dropped.
 const TX_QUEUE_CAPACITY: usize = 4_096;
+/// Encoded bytes of the gossiped transactions waiting for validation; more
+/// are dropped. Each also holds a decoded copy, so memory is about twice
+/// this (without it, 4096 transactions of 128 KiB: about 1 GiB).
+const TX_QUEUE_MAX_BYTES: usize = 32 * 1024 * 1024;
 /// Transactions validated in parallel (signature checks are CPU-bound).
 const TX_WORKERS: usize = 4;
 
@@ -133,6 +138,8 @@ pub struct NodeHandler {
     sync: Arc<SyncManager>,
     consensus: RwLock<Arc<dyn ConsensusSink>>,
     txs: mpsc::Sender<IncomingTx>,
+    /// Encoded bytes queued in `txs`.
+    queued_bytes: Arc<AtomicUsize>,
     workers: std::sync::Mutex<Vec<JoinHandle<()>>>,
 }
 
@@ -156,10 +163,12 @@ impl NodeHandler {
     ) -> Arc<Self> {
         let (txs, rx) = mpsc::channel(TX_QUEUE_CAPACITY);
         let rx = Arc::new(AsyncMutex::new(rx));
+        let queued_bytes = Arc::new(AtomicUsize::new(0));
         let workers = (0..TX_WORKERS)
             .map(|_| {
                 runtime.spawn(tx_worker(
                     Arc::clone(&rx),
+                    Arc::clone(&queued_bytes),
                     Arc::clone(&pool),
                     Arc::clone(&network),
                     stop.clone(),
@@ -170,6 +179,7 @@ impl NodeHandler {
             sync,
             consensus: RwLock::new(Arc::new(NoConsensus)),
             txs,
+            queued_bytes,
             workers: std::sync::Mutex::new(workers),
         })
     }
@@ -206,7 +216,12 @@ impl NodeHandler {
                 return;
             }
         };
-        if self.txs.try_send(IncomingTx { from, tx, payload }).is_err() {
+        let len = payload.len();
+        let queued = self.queued_bytes.fetch_add(len, Ordering::Relaxed);
+        if queued.saturating_add(len) > TX_QUEUE_MAX_BYTES
+            || self.txs.try_send(IncomingTx { from, tx, payload }).is_err()
+        {
+            self.queued_bytes.fetch_sub(len, Ordering::Relaxed);
             tracing::trace!(%from, "transaction queue full; gossiped transaction dropped");
         }
     }
@@ -214,6 +229,7 @@ impl NodeHandler {
 
 async fn tx_worker(
     rx: Arc<AsyncMutex<mpsc::Receiver<IncomingTx>>>,
+    queued_bytes: Arc<AtomicUsize>,
     pool: Arc<dyn TxPool>,
     network: Arc<NetworkSlot>,
     mut stop: watch::Receiver<bool>,
@@ -226,6 +242,7 @@ async fn tx_worker(
         let Some(IncomingTx { from, tx, payload }) = next else {
             break;
         };
+        queued_bytes.fetch_sub(payload.len(), Ordering::Relaxed);
         let pool = Arc::clone(&pool);
         match tokio::task::spawn_blocking(move || pool.insert(tx)).await {
             Ok(Ok(hash)) => {

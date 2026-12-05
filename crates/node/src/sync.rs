@@ -8,12 +8,19 @@
 //! | 2 | [`GetBlocks`] `[from, max]` | "send blocks `from..from+max`" |
 //! | 3 | `Blocks` `[[block, certificate], …]` | at most [`MAX_BLOCKS_PER_RESPONSE`] blocks and [`MAX_RESPONSE_BYTES`] |
 //!
-//! The requester asks the peer with the highest head, accepts only the
-//! response it is waiting for, checks every certificate against the
+//! The requester asks the peers that are far enough ahead in turn (the one
+//! asked least recently first, newly announced peers last), accepts only
+//! the response it is waiting for, checks that it starts at the requested
+//! height and is consecutive, checks every certificate against the
 //! validator set, fully verifies and commits each block
 //! ([`NodeApp::import_certified`]), and asks again until it reaches the
-//! peer's head. A peer that sends garbage, an invalid block, an empty
-//! answer or nothing in time is ignored for [`PENALTY`].
+//! peer's head. A peer that sends garbage, an invalid block, blocks other
+//! than the ones requested, an empty answer or nothing in time is ignored
+//! for [`PENALTY`].
+//!
+//! Peers are rotated rather than picked by the highest reported head: a
+//! head is only a claim, and a peer claiming `u64::MAX` must not be able to
+//! keep every request to itself.
 
 use crate::{NetworkSlot, NodeApp};
 use alloy_rlp::{Encodable, RlpDecodable, RlpEncodable};
@@ -185,12 +192,24 @@ pub fn build_response(
 struct Request {
     peer: PeerId,
     sent: Instant,
+    /// First height requested: the response must start there.
+    from: u64,
+}
+
+/// What we know about a connected peer.
+#[derive(Debug, Clone, Copy)]
+struct PeerHead {
+    /// Head height it reported (a claim, not a proof).
+    head: u64,
+    /// When we last asked it for blocks (initially: when it announced
+    /// itself, so newcomers queue behind known peers).
+    last_asked: Instant,
 }
 
 #[derive(Debug, Default)]
 struct SyncState {
     /// Heads reported by connected peers.
-    heads: BTreeMap<PeerId, u64>,
+    heads: BTreeMap<PeerId, PeerHead>,
     /// Peers ignored until the given instant.
     penalized: BTreeMap<PeerId, Instant>,
     /// The outstanding request, if any.
@@ -281,7 +300,7 @@ impl SyncManager {
     pub fn best_peer_head(&self) -> Option<u64> {
         let now = Instant::now();
         let st = lock(&self.state);
-        st.heads.iter().filter(|(p, _)| !st.is_penalized(p, now)).map(|(_, h)| *h).max()
+        st.heads.iter().filter(|(p, _)| !st.is_penalized(p, now)).map(|(_, h)| h.head).max()
     }
 
     fn send(&self, peer: PeerId, msg: &SyncMessage) -> bool {
@@ -347,11 +366,15 @@ impl SyncManager {
             return;
         }
         {
+            let now = Instant::now();
             let mut st = lock(&self.state);
-            if st.is_penalized(&from, Instant::now()) {
+            if st.is_penalized(&from, now) {
                 return;
             }
-            st.heads.insert(from, status.head);
+            st.heads
+                .entry(from)
+                .and_modify(|p| p.head = status.head)
+                .or_insert(PeerHead { head: status.head, last_asked: now });
         }
         self.maybe_request();
     }
@@ -377,19 +400,20 @@ impl SyncManager {
     }
 
     fn on_blocks(self: &Arc<Self>, from: PeerId, payload: Bytes) {
-        {
+        let request = {
             let mut st = lock(&self.state);
-            if !st.in_flight.is_some_and(|r| r.peer == from) {
+            let Some(request) = st.in_flight.filter(|r| r.peer == from) else {
                 tracing::trace!(%from, "unsolicited sync blocks dropped");
                 return;
-            }
+            };
             st.in_flight = None;
             st.importing = true;
-        }
+            request
+        };
         let this = Arc::clone(self);
         self.runtime.spawn_blocking(move || {
             let result = match SyncMessage::decode(&payload) {
-                Ok(SyncMessage::Blocks(blocks)) => this.import(&blocks),
+                Ok(SyncMessage::Blocks(blocks)) => this.import_response(request.from, &blocks),
                 Ok(_) => Err("not a blocks message".to_string()),
                 Err(e) => Err(e.to_string()),
             };
@@ -409,10 +433,34 @@ impl SyncManager {
         });
     }
 
-    /// Import a response in order. Returns how many blocks were committed.
+    /// Import the answer to a request for blocks from height `from`: it
+    /// must hold exactly the consecutive blocks `from, from + 1, …`.
+    /// Anything else (in particular blocks we already have, which would
+    /// import nothing) is the peer's fault.
+    fn import_response(&self, from: u64, blocks: &[CertifiedBlock]) -> Result<usize, String> {
+        let first = blocks.first().ok_or("empty response")?.block.header.number;
+        if first != from {
+            return Err(format!("response starts at block {first}, requested {from}"));
+        }
+        self.import(blocks)
+    }
+
+    /// Import consecutive blocks in order, skipping those at or below our
+    /// head (consensus may have committed them meanwhile). Returns how many
+    /// blocks were committed.
     fn import(&self, blocks: &[CertifiedBlock]) -> Result<usize, String> {
         if blocks.is_empty() {
             return Err("empty response".into());
+        }
+        for pair in blocks.windows(2) {
+            if let [a, b] = pair
+                && a.block.header.number.checked_add(1) != Some(b.block.header.number)
+            {
+                return Err(format!(
+                    "block {} follows block {} in the response",
+                    b.block.header.number, a.block.header.number
+                ));
+            }
         }
         let mut imported = 0usize;
         for cb in blocks {
@@ -432,8 +480,8 @@ impl SyncManager {
         Ok(imported)
     }
 
-    /// Ask the highest peer for the next blocks, unless a request or an
-    /// import is already under way.
+    /// Ask the next peer far enough ahead (least recently asked first) for
+    /// the next blocks, unless a request or an import is already under way.
     pub fn maybe_request(&self) {
         let our = match self.app.storage().head() {
             Ok(h) => h.number,
@@ -447,16 +495,19 @@ impl SyncManager {
                 return;
             }
             st.penalized.retain(|_, until| *until > now);
-            let best = st
+            let next = st
                 .heads
                 .iter()
-                .filter(|(p, h)| **h >= wanted && !st.penalized.contains_key(p))
-                .max_by_key(|(_, h)| **h)
+                .filter(|(p, h)| h.head >= wanted && !st.penalized.contains_key(p))
+                .min_by_key(|(p, h)| (h.last_asked, **p))
                 .map(|(p, _)| *p);
-            let Some(peer) = best else {
+            let Some(peer) = next else {
                 return;
             };
-            st.in_flight = Some(Request { peer, sent: now });
+            if let Some(h) = st.heads.get_mut(&peer) {
+                h.last_asked = now;
+            }
+            st.in_flight = Some(Request { peer, sent: now, from: our.saturating_add(1) });
             peer
         };
         let req = GetBlocks { from: our.saturating_add(1), max: MAX_BLOCKS_PER_RESPONSE };

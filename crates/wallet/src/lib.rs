@@ -18,7 +18,7 @@
 //!
 //! | Поле | Откуда |
 //! |---|---|
-//! | `chain_id` | `eth_chainId` |
+//! | `chain_id` | `eth_chainId`; с `--chain-id` кошелёк откажется подписывать, если узел назвал другую сеть |
 //! | `nonce` | `eth_getTransactionCount(адрес, "pending")` |
 //! | `max_priority_fee_per_gas` | `eth_maxPriorityFeePerGas` |
 //! | `max_fee_per_gas` | `2 × baseFee последнего блока + чаевые` |
@@ -31,6 +31,9 @@
 //! ## Ограничения
 //!
 //! - Файл ключа не зашифрован паролем.
+//! - Узлу RPC доверяют комиссии и оценку газа: злонамеренный узел может
+//!   завысить чаевые. Задавайте `--max-fee`/`--tip` и `--chain-id`, если
+//!   узел чужой.
 //! - ABI: только статические типы (`address`, `bool`, `uintN`, `bytesN`).
 
 pub mod abi;

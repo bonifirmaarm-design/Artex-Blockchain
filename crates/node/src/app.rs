@@ -7,6 +7,7 @@
 //! trait objects, so tests can substitute any of them.
 
 use alloy_rlp::Encodable;
+use artex_crypto::Signature;
 use artex_interfaces::{
     AppError, Application, BlockEnv, ExecutionError, ExecutionOutcome, Executor, ProposalContext,
     StateChanges, Storage, StorageError, TxPool,
@@ -15,6 +16,7 @@ use artex_primitives::{
     B256, Block, Bloom, Bytes, CommitCertificate, Header, MAX_BLOCK_SIZE_BYTES, ProposedBlock,
     Receipt, SignedTransaction, ValidatorSet, next_base_fee, receipts_root, tx_root,
 };
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -104,8 +106,27 @@ pub fn unix_time_ms() -> u64 {
 struct Executed {
     block_hash: B256,
     parent_hash: B256,
+    /// A proposer signature verified for this block (`verify`); `None` for
+    /// our own proposals, which are signed after `propose`.
+    signature: Option<Signature>,
     receipts: Vec<Receipt>,
     changes: StateChanges,
+}
+
+/// Which header rules apply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Rules {
+    /// A proposal (`verify`): every rule, including the local clock and the
+    /// proposer signature.
+    Proposal,
+    /// A block with a commit certificate (`commit`, sync): final whatever
+    /// our clock says, and whatever its proposer signature says. The block
+    /// hash, which the certificate signs, covers the header and (through
+    /// `tx_root`) the transactions but not the proposer signature, so
+    /// anyone relaying a decided block can replace that signature; refusing
+    /// the block for it would let them stop a node (the consensus engine
+    /// halts when a commit fails).
+    Certified,
 }
 
 /// The [`Application`] of an Artex node.
@@ -221,8 +242,8 @@ impl NodeApp {
 
     /// Import a finalised block received from a peer (block sync): the
     /// certificate is checked against the validator set first, then the
-    /// block is committed with every header rule (except the clock) and a
-    /// strict re-execution. All of it happens under the block lock, so a
+    /// block is committed with every header rule (except the clock and the
+    /// proposer signature, see `commit`) and a strict re-execution. All of it happens under the block lock, so a
     /// consensus commit of the same block in between is a no-op, not an
     /// error. Blocks at or below the head that are already stored are
     /// accepted as no-ops.
@@ -254,15 +275,10 @@ impl NodeApp {
         }
     }
 
-    /// Every header rule that needs no execution. `check_clock` enables the
-    /// "not too far in the future" rule (off for certified blocks: a commit
-    /// certificate is authoritative whatever our clock says).
-    fn check_header(
-        &self,
-        block: &Block,
-        parent: &Header,
-        check_clock: bool,
-    ) -> Result<(), AppError> {
+    /// Every header rule that needs no execution. [`Rules::Certified`]
+    /// skips the "not too far in the future" rule and the proposer
+    /// signature: a commit certificate is authoritative over both.
+    fn check_header(&self, block: &Block, parent: &Header, rules: Rules) -> Result<(), AppError> {
         let h = &block.header;
         if h.chain_id != self.chain_id {
             return Err(invalid(format!(
@@ -287,7 +303,7 @@ impl NodeApp {
                 h.timestamp_ms, parent.timestamp_ms
             )));
         }
-        if check_clock {
+        if rules == Rules::Proposal {
             let limit = self.clock.now_ms().saturating_add(MAX_FUTURE_DRIFT_MS);
             if h.timestamp_ms > limit {
                 return Err(invalid(format!(
@@ -337,10 +353,46 @@ impl NodeApp {
         if !block.tx_root_matches() {
             return Err(invalid("transaction root does not match the transactions"));
         }
-        block
-            .verify_signature(&proposer.public_key)
-            .map_err(|_| invalid("invalid proposer signature"))?;
+        if rules == Rules::Proposal {
+            block
+                .verify_signature(&proposer.public_key)
+                .map_err(|_| invalid("invalid proposer signature"))?;
+        }
         Ok(())
+    }
+
+    /// `block` as it should be stored: with its own proposer signature if
+    /// that is valid, otherwise with `verified` (the signature of the same
+    /// block checked by `verify`), otherwise as received.
+    fn with_valid_signature<'a>(
+        &self,
+        block: &'a Block,
+        verified: Option<Signature>,
+    ) -> Cow<'a, Block> {
+        if verified.as_ref() == Some(&block.signature) {
+            return Cow::Borrowed(block);
+        }
+        let valid = self
+            .validators
+            .index_of(&block.header.proposer)
+            .and_then(|i| self.validators.get(i))
+            .is_some_and(|v| block.verify_signature(&v.public_key).is_ok());
+        match verified {
+            _ if valid => Cow::Borrowed(block),
+            Some(signature) => Cow::Owned(Block {
+                header: block.header.clone(),
+                signature,
+                transactions: block.transactions.clone(),
+            }),
+            None => {
+                tracing::warn!(
+                    number = block.header.number,
+                    hash = %block.hash(),
+                    "certified block carries an invalid proposer signature; stored as received"
+                );
+                Cow::Borrowed(block)
+            }
+        }
     }
 
     /// Strict re-execution on top of the head, reproducing every root.
@@ -392,6 +444,7 @@ impl NodeApp {
         Ok(Executed {
             block_hash: block.hash(),
             parent_hash: parent.hash(),
+            signature: None,
             receipts: outcome.receipts,
             changes: outcome.changes,
         })
@@ -490,6 +543,7 @@ impl Application for NodeApp {
                 self.remember(Executed {
                     block_hash: header.hash(),
                     parent_hash: header.parent_hash,
+                    signature: None,
                     receipts: outcome.receipts,
                     changes: outcome.changes,
                 });
@@ -514,8 +568,9 @@ impl Application for NodeApp {
     fn verify(&self, block: &Block) -> Result<(), AppError> {
         let _guard = lock(&self.lock);
         let parent = self.storage.head()?;
-        self.check_header(block, &parent, true)?;
-        let executed = self.execute_block(block, &parent)?;
+        self.check_header(block, &parent, Rules::Proposal)?;
+        let mut executed = self.execute_block(block, &parent)?;
+        executed.signature = Some(block.signature.clone());
         self.remember(executed);
         Ok(())
     }
@@ -529,15 +584,16 @@ impl Application for NodeApp {
         }
         self.check_certificate(block, certificate)?;
         let hash = block.hash();
+        // Cheap next to execution, and never skipped: the cache is keyed by
+        // the header hash, and the header commits to the transactions
+        // through `tx_root`, which this checks.
+        self.check_header(block, &head, Rules::Certified)?;
         let executed = match self.take_cached(&hash, &head.hash()) {
-            // The cache key is the header hash, and the header commits to
-            // the transactions through `tx_root`.
-            Some(e) if block.tx_root_matches() => e,
-            _ => {
-                self.check_header(block, &head, false)?;
-                self.execute_block(block, &head)?
-            }
+            Some(e) => e,
+            None => self.execute_block(block, &head)?,
         };
+        let block = self.with_valid_signature(block, executed.signature);
+        let block = block.as_ref();
         self.storage.commit(block, certificate, &executed.receipts, &executed.changes)?;
         lock(&self.cache).clear();
         self.pool.on_block_committed(block);
