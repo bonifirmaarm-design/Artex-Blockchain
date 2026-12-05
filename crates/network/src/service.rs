@@ -17,7 +17,8 @@ use artex_primitives::Bytes;
 use core::fmt;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -32,6 +33,12 @@ use tokio::time::{Instant, sleep, sleep_until, timeout, timeout_at};
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 /// Pause after a failed `accept` (e.g. out of file descriptors).
 const ACCEPT_ERROR_PAUSE: Duration = Duration::from_millis(100);
+/// Most inbound handshakes one remote host may have in progress at once,
+/// so that one host cannot hold every handshake slot with silent sockets.
+const MAX_PENDING_HANDSHAKES_PER_HOST: usize = 2;
+/// Most established inbound connections from one remote host. Node
+/// identities cost nothing, so without this one host could fill every slot.
+const MAX_INBOUND_PER_HOST: usize = 4;
 
 /// Errors from [`NetworkService::start`].
 #[derive(Debug, thiserror::Error)]
@@ -53,6 +60,56 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     // All guarded state is updated with plain field writes, so it stays
     // consistent even if a holder panicked; never propagate poisoning.
     m.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// The remote host an inbound connection is counted against for the
+/// per-host limits: an IPv4 address, or the /64 prefix of an IPv6 address
+/// (a single machine usually controls a whole /64).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Host {
+    V4(Ipv4Addr),
+    V6(u64),
+}
+
+impl Host {
+    /// The host of a remote address. `None` for the default loopback
+    /// addresses `127.0.0.1` and `::1`, which are exempt from per-host
+    /// limits so that local multi-node networks keep working (only local
+    /// processes can connect from them).
+    fn of(addr: SocketAddr) -> Option<Self> {
+        let ip = match addr.ip() {
+            IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+            v4 => v4,
+        };
+        match ip {
+            IpAddr::V4(v4) if v4 == Ipv4Addr::LOCALHOST => None,
+            IpAddr::V4(v4) => Some(Host::V4(v4)),
+            IpAddr::V6(v6) if v6 == Ipv6Addr::LOCALHOST => None,
+            IpAddr::V6(v6) => Some(Host::V6(u64::try_from(v6.to_bits() >> 64).unwrap_or(u64::MAX))),
+        }
+    }
+}
+
+/// Inbound handshakes in progress, per remote host.
+type PendingByHost = Arc<Mutex<BTreeMap<Host, usize>>>;
+
+/// Counts one inbound handshake against its host until dropped.
+struct PendingSlot {
+    pending: PendingByHost,
+    host: Option<Host>,
+}
+
+impl Drop for PendingSlot {
+    fn drop(&mut self) {
+        let Some(host) = self.host else { return };
+        let mut pending = lock(&self.pending);
+        if let Some(n) = pending.get_mut(&host) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                pending.remove(&host);
+            }
+        }
+    }
 }
 
 /// A one-shot, level-triggered stop signal.
@@ -86,6 +143,10 @@ struct Conn {
     id: u64,
     /// Who dialed: used to break ties between simultaneous connections.
     initiator: PeerId,
+    /// Whether the peer dialed us.
+    inbound: bool,
+    /// The remote host of an inbound connection, if per-host limits apply.
+    host: Option<Host>,
     queue: OutboundQueue,
     closed: Signal,
 }
@@ -126,12 +187,15 @@ enum Enqueued {
 enum Dial {
     /// A session ran (and has ended).
     Connected(PeerId),
-    /// The peer at this address is known, but no session was established
-    /// (e.g. it is already connected through another connection).
+    /// The peer at this address authenticated itself, but no session was
+    /// established (e.g. it is already connected through another
+    /// connection).
     Rejected(PeerId),
-    /// The address is our own listener.
-    OurselvesStop,
-    /// Connection or handshake failure.
+    /// Connection or handshake failure, or a refusal based on what the
+    /// responder claimed before authenticating. Nothing unauthenticated is
+    /// remembered: a man in the middle must not be able to stop or suppress
+    /// future dials (e.g. by echoing our own Hello, or by claiming to be a
+    /// peer we are already connected to).
     Failed,
 }
 
@@ -140,6 +204,10 @@ struct Shared {
     local: LocalIdentity,
     handler: Arc<dyn NetworkHandler>,
     peers: Mutex<BTreeMap<PeerId, Arc<Conn>>>,
+    /// Peer slots inbound connections may use: `max_peers` minus the slots
+    /// reserved for dialing bootstrap peers.
+    max_inbound: usize,
+    pending_by_host: PendingByHost,
     /// Serialises "change `peers` + notify the handler" so that connect and
     /// disconnect notifications for a peer are delivered in order.
     events: Mutex<()>,
@@ -152,11 +220,23 @@ struct Shared {
 }
 
 impl Shared {
-    fn new(config: NetworkConfig, local: LocalIdentity, handler: Arc<dyn NetworkHandler>) -> Self {
+    /// `bootstrap_peers` is the number of distinct addresses we dial: up to
+    /// half of `max_peers` is kept free of inbound connections for them, so
+    /// that inbound peers (identities cost nothing) can never eclipse the
+    /// node by leaving it no room to reach the peers its operator chose.
+    fn new(
+        config: NetworkConfig,
+        local: LocalIdentity,
+        handler: Arc<dyn NetworkHandler>,
+        bootstrap_peers: usize,
+    ) -> Self {
+        let reserved = bootstrap_peers.min(config.max_peers / 2);
         Self {
             local,
             handler,
             peers: Mutex::new(BTreeMap::new()),
+            max_inbound: config.max_peers.saturating_sub(reserved),
+            pending_by_host: Arc::new(Mutex::new(BTreeMap::new())),
             events: Mutex::new(()),
             disconnects: watch::Sender::new(0),
             shutdown: Signal::new(),
@@ -182,51 +262,116 @@ impl Shared {
         lock(&self.peers).len()
     }
 
-    /// May a connection to `peer`, dialed by `initiator`, be added?
+    /// Call into the handler, containing a panic (a bug in the node, which
+    /// a peer may be able to trigger) so that it can neither kill a dial
+    /// loop nor abort our bookkeeping halfway. Returns `false` on a panic.
+    fn notify(&self, call: impl FnOnce(&dyn NetworkHandler)) -> bool {
+        catch_unwind(AssertUnwindSafe(|| call(&*self.handler))).is_ok()
+    }
+
+    /// Room for one more inbound connection from `host`?
+    fn inbound_room(
+        &self,
+        peers: &BTreeMap<PeerId, Arc<Conn>>,
+        host: Option<Host>,
+    ) -> Result<(), &'static str> {
+        if peers.values().filter(|c| c.inbound).count() >= self.max_inbound {
+            return Err("too many inbound peers");
+        }
+        if host.is_some()
+            && peers.values().filter(|c| c.host == host).count() >= MAX_INBOUND_PER_HOST
+        {
+            return Err("too many peers from this host");
+        }
+        Ok(())
+    }
+
+    /// Cheap check before any handshake work: could an inbound connection
+    /// from `host` be admitted right now?
+    fn may_accept(&self, host: Option<Host>) -> bool {
+        let peers = lock(&self.peers);
+        peers.len() < self.config.max_peers && self.inbound_room(&peers, host).is_ok()
+    }
+
+    /// Count an inbound handshake against its host; `None` if the host
+    /// already has too many in progress.
+    fn pending_slot(&self, host: Option<Host>) -> Option<PendingSlot> {
+        if let Some(h) = host {
+            let mut pending = lock(&self.pending_by_host);
+            let n = pending.entry(h).or_insert(0);
+            if *n >= MAX_PENDING_HANDSHAKES_PER_HOST {
+                return None;
+            }
+            *n = n.saturating_add(1);
+        }
+        Some(PendingSlot { pending: self.pending_by_host.clone(), host })
+    }
+
+    /// May a connection to `peer`, dialed by `initiator` (from `host`, for
+    /// an inbound connection), be added?
     ///
     /// Returns the connection it would replace, if any. Two connections to
     /// the same peer can appear when both sides dial each other at once;
     /// both sides then keep the one dialed by the smaller `PeerId`, so they
     /// agree without talking. A second connection in the same direction is a
-    /// duplicate and is refused.
+    /// duplicate and is refused. A new inbound peer must also fit the
+    /// inbound and per-host limits.
     fn admission(
         &self,
         peers: &BTreeMap<PeerId, Arc<Conn>>,
         peer: &PeerId,
         initiator: &PeerId,
+        host: Option<Host>,
     ) -> Result<Option<Arc<Conn>>, &'static str> {
         if self.shutdown.is_triggered() {
             return Err("shutting down");
         }
-        match peers.get(peer) {
-            Some(existing) => {
-                let preferred = (*peer).min(self.local.peer_id());
-                if existing.initiator != *initiator && *initiator == preferred {
-                    Ok(Some(existing.clone()))
-                } else {
-                    Err("duplicate connection")
-                }
-            }
-            None if peers.len() >= self.config.max_peers => Err("too many peers"),
-            None => Ok(None),
+        if let Some(existing) = peers.get(peer) {
+            let preferred = (*peer).min(self.local.peer_id());
+            return if existing.initiator != *initiator && *initiator == preferred {
+                Ok(Some(existing.clone()))
+            } else {
+                Err("duplicate connection")
+            };
         }
+        if peers.len() >= self.config.max_peers {
+            return Err("too many peers");
+        }
+        if *initiator != self.local.peer_id() {
+            self.inbound_room(peers, host)?;
+        }
+        Ok(None)
     }
 
     /// Non-binding admission check, used mid-handshake to abort early.
-    fn precheck(&self, peer: &PeerId, initiator: &PeerId) -> Result<(), HandshakeError> {
+    fn precheck(
+        &self,
+        peer: &PeerId,
+        initiator: &PeerId,
+        host: Option<Host>,
+    ) -> Result<(), HandshakeError> {
         let peers = lock(&self.peers);
-        self.admission(&peers, peer, initiator).map(|_| ()).map_err(HandshakeError::Rejected)
+        self.admission(&peers, peer, initiator, host).map(|_| ()).map_err(HandshakeError::Rejected)
     }
 
-    /// Add an authenticated connection and announce new peers.
-    fn register(&self, peer: PeerId, initiator: PeerId) -> Result<Arc<Conn>, HandshakeError> {
+    /// Add an authenticated connection and announce new peers. `host` is
+    /// the remote host of an inbound connection (ignored for outbound ones).
+    fn register(
+        &self,
+        peer: PeerId,
+        initiator: PeerId,
+        host: Option<Host>,
+    ) -> Result<Arc<Conn>, HandshakeError> {
         let _events = lock(&self.events);
         let mut peers = lock(&self.peers);
         let replaced =
-            self.admission(&peers, &peer, &initiator).map_err(HandshakeError::Rejected)?;
+            self.admission(&peers, &peer, &initiator, host).map_err(HandshakeError::Rejected)?;
+        let inbound = initiator != self.local.peer_id();
         let conn = Arc::new(Conn {
             id: self.next_conn_id.fetch_add(1, Ordering::Relaxed),
             initiator,
+            inbound,
+            host: if inbound { host } else { None },
             queue: OutboundQueue::new(
                 self.config.max_queue_bytes_per_peer,
                 self.config.max_queue_messages_per_peer,
@@ -238,7 +383,10 @@ impl Shared {
         match replaced {
             // The peer stays connected from the handler's point of view.
             Some(old) => old.close(),
-            None => self.handler.on_peer_connected(peer),
+            // A panicking handler still counts as told: the connection stays.
+            None => {
+                self.notify(|h| h.on_peer_connected(peer));
+            }
         }
         Ok(conn)
     }
@@ -258,7 +406,7 @@ impl Shared {
         };
         if removed {
             if notify {
-                self.handler.on_peer_disconnected(peer);
+                self.notify(|h| h.on_peer_disconnected(peer));
             }
             self.disconnects.send_modify(|n| *n = n.wrapping_add(1));
         }
@@ -303,7 +451,7 @@ impl Shared {
                 () = self.shutdown.wait() => break,
                 res = listener.accept() => res,
             };
-            let (stream, _addr) = match accepted {
+            let (stream, addr) = match accepted {
                 Ok(conn) => conn,
                 Err(_) => {
                     tokio::select! {
@@ -312,21 +460,32 @@ impl Shared {
                     }
                 }
             };
-            // Cheap rejections first: no handshake work for excess peers.
-            if self.peer_count() >= self.config.max_peers {
+            // Cheap rejections first: no handshake work for excess peers,
+            // and no host may hold more than its share of handshake slots.
+            let host = Host::of(addr);
+            if !self.may_accept(host) {
                 drop(stream);
                 continue;
             }
+            let Some(slot) = self.pending_slot(host) else {
+                drop(stream);
+                continue;
+            };
             let Ok(permit) = self.handshake_slots.clone().try_acquire_owned() else {
                 drop(stream);
                 continue;
             };
             let shared = self.clone();
-            self.spawn(async move { shared.handle_inbound(stream, permit).await });
+            self.spawn(async move { shared.handle_inbound(stream, host, (permit, slot)).await });
         }
     }
 
-    async fn handle_inbound(self: Arc<Self>, mut stream: TcpStream, permit: OwnedSemaphorePermit) {
+    async fn handle_inbound(
+        self: Arc<Self>,
+        mut stream: TcpStream,
+        host: Option<Host>,
+        slots: (OwnedSemaphorePermit, PendingSlot),
+    ) {
         let _ = stream.set_nodelay(true);
         let deadline = self.handshake_deadline();
         let local = &self.local;
@@ -335,17 +494,16 @@ impl Shared {
             let remote = hello.remote_id();
             // Admission is decided after flight 2 on purpose: the initiator
             // then learns who we are and, if it is a duplicate, aborts by
-            // itself and stops redialing until a disconnect. Excess peers
-            // were already turned away in `accept_loop`.
+            // itself. Excess peers were already turned away in `accept_loop`.
             let verified = self.step(deadline, hello.respond(&mut stream, local)).await?;
-            self.precheck(&remote, &remote)?;
+            self.precheck(&remote, &remote, host)?;
             self.step(deadline, verified.confirm(&mut stream, local)).await
         }
         .await;
-        drop(permit);
+        drop(slots);
         let Ok(est) = result else { return };
         let peer = est.peer_id;
-        if let Ok(conn) = self.register(peer, peer) {
+        if let Ok(conn) = self.register(peer, peer, host) {
             self.run_connection(stream, est, conn).await;
         }
     }
@@ -382,7 +540,6 @@ impl Shared {
                     known = Some(id);
                     false
                 }
-                Dial::OurselvesStop => return,
                 Dial::Failed => false,
             };
             if had_session {
@@ -413,20 +570,24 @@ impl Shared {
         let deadline = self.handshake_deadline();
         let local_id = self.local.peer_id();
 
-        let pending = match self.step(deadline, initiator_start(&mut stream, &self.local)).await {
-            Ok(p) => p,
-            Err(HandshakeError::SelfConnection) => return Dial::OurselvesStop,
-            Err(_) => return Dial::Failed,
+        // A genuine self-dial never gets here as `SelfConnection`: our own
+        // responder hangs up before flight 2. Seeing our own node key in
+        // flight 2 means someone reflected our Hello, so it is an ordinary
+        // failure, retried with backoff.
+        let Ok(pending) = self.step(deadline, initiator_start(&mut stream, &self.local)).await
+        else {
+            return Dial::Failed;
         };
-        let remote = pending.remote_id();
-        if self.precheck(&remote, &local_id).is_err() {
-            return Dial::Rejected(remote);
+        // The identity in flight 2 is not authenticated yet: abort early if
+        // it could not be admitted, but do not remember it.
+        if self.precheck(&pending.remote_id(), &local_id, None).is_err() {
+            return Dial::Failed;
         }
         let Ok(est) = self.step(deadline, pending.finish(&mut stream, &self.local)).await else {
             return Dial::Failed;
         };
         let peer = est.peer_id;
-        match self.register(peer, local_id) {
+        match self.register(peer, local_id, None) {
             Ok(conn) => {
                 self.run_connection(stream, est, conn).await;
                 Dial::Connected(peer)
@@ -471,7 +632,12 @@ impl Shared {
             };
             match next {
                 Ok(Frame::Keepalive) => {}
-                Ok(Frame::Message(topic, payload)) => self.handler.on_message(peer, topic, payload),
+                Ok(Frame::Message(topic, payload)) => {
+                    // The handler panicked, maybe on purpose: drop the peer.
+                    if !self.notify(|h| h.on_message(peer, topic, payload)) {
+                        return;
+                    }
+                }
                 // Garbage, oversize, bad tag, idle or closed socket: drop.
                 Err(_) => return,
             }
@@ -595,7 +761,7 @@ impl NetworkService {
             .filter(|a| !is_own_address(*a, local_addr))
             .collect();
 
-        let shared = Arc::new(Shared::new(config, local, handler));
+        let shared = Arc::new(Shared::new(config, local, handler, bootstrap.len()));
         shared.spawn(shared.clone().accept_loop(listener));
         for addr in bootstrap {
             shared.spawn(shared.clone().dial_loop(addr));
@@ -723,16 +889,16 @@ mod tests {
         let low = PeerId(B256::repeat_byte(0x00));
         let high = PeerId(B256::repeat_byte(0xff));
         assert!(low < me && me < high);
-        (Shared::new(config, local, events.clone()), events, me, low, high)
+        (Shared::new(config, local, events.clone(), 0), events, me, low, high)
     }
 
     #[test]
     fn same_direction_duplicates_are_refused() {
         let (s, events, me, low, _) = shared(10);
-        let first = s.register(low, me).unwrap();
+        let first = s.register(low, me, None).unwrap();
         assert_eq!(events.take(), vec![(true, low)]);
-        assert!(matches!(s.register(low, me), Err(HandshakeError::Rejected(_))));
-        assert!(s.precheck(&low, &me).is_err());
+        assert!(matches!(s.register(low, me, None), Err(HandshakeError::Rejected(_))));
+        assert!(s.precheck(&low, &me, None).is_err());
         assert!(!first.closed.is_triggered());
         assert!(events.take().is_empty());
     }
@@ -742,20 +908,20 @@ mod tests {
         let (s, events, me, low, high) = shared(10);
 
         // `low < me`: the connection `low` dialed wins.
-        let ours = s.register(low, me).unwrap();
-        assert!(s.precheck(&low, &low).is_ok());
-        let theirs = s.register(low, low).unwrap();
+        let ours = s.register(low, me, None).unwrap();
+        assert!(s.precheck(&low, &low, None).is_ok());
+        let theirs = s.register(low, low, None).unwrap();
         assert!(ours.closed.is_triggered(), "the losing connection is closed");
         assert!(!theirs.closed.is_triggered());
-        assert!(s.register(low, me).is_err());
-        assert!(s.register(low, low).is_err(), "and now it is a plain duplicate");
+        assert!(s.register(low, me, None).is_err());
+        assert!(s.register(low, low, None).is_err(), "and now it is a plain duplicate");
 
         // `me < high`: the connection we dialed wins.
-        let theirs = s.register(high, high).unwrap();
-        assert!(s.precheck(&high, &high).is_err());
-        let ours = s.register(high, me).unwrap();
+        let theirs = s.register(high, high, None).unwrap();
+        assert!(s.precheck(&high, &high, None).is_err());
+        let ours = s.register(high, me, None).unwrap();
         assert!(theirs.closed.is_triggered());
-        assert!(s.register(high, high).is_err());
+        assert!(s.register(high, high, None).is_err());
 
         // One "connected" per peer; replacements are invisible to the handler.
         assert_eq!(events.take(), vec![(true, low), (true, high)]);
@@ -772,11 +938,14 @@ mod tests {
     #[test]
     fn max_peers_limits_new_peers_only() {
         let (s, _, me, low, high) = shared(1);
-        s.register(low, me).unwrap();
-        assert!(matches!(s.register(high, me), Err(HandshakeError::Rejected("too many peers"))));
-        assert!(s.precheck(&high, &high).is_err());
+        s.register(low, me, None).unwrap();
+        assert!(matches!(
+            s.register(high, me, None),
+            Err(HandshakeError::Rejected("too many peers"))
+        ));
+        assert!(s.precheck(&high, &high, None).is_err());
         // Replacing the connection of an existing peer is still allowed.
-        s.register(low, low).unwrap();
+        s.register(low, low, None).unwrap();
         assert_eq!(s.peer_count(), 1);
     }
 
@@ -784,7 +953,7 @@ mod tests {
     fn nothing_is_admitted_after_shutdown() {
         let (s, _, me, low, _) = shared(10);
         s.shutdown.trigger();
-        assert!(s.register(low, me).is_err());
+        assert!(s.register(low, me, None).is_err());
     }
 
     #[test]
@@ -792,8 +961,8 @@ mod tests {
         let (s, events, me, low, _) = shared(10);
         let mut config = s.config.clone();
         config.max_queue_bytes_per_peer = 10;
-        let s = Shared::new(config, LocalIdentity::new(Keypair::from_seed(&[1; 32]), 1), events);
-        let conn = s.register(low, me).unwrap();
+        let s = Shared::new(config, LocalIdentity::new(Keypair::from_seed(&[1; 32]), 1), events, 0);
+        let conn = s.register(low, me, None).unwrap();
         let big = Bytes::from(vec![0u8; 8]);
         assert_eq!(s.enqueue(&conn, Topic::Transactions, big.clone()), Enqueued::Queued);
         assert_eq!(s.enqueue(&conn, Topic::Transactions, big.clone()), Enqueued::Dropped);
@@ -801,6 +970,131 @@ mod tests {
         assert_eq!(s.enqueue(&conn, Topic::Consensus, big.clone()), Enqueued::Disconnected);
         assert!(conn.closed.is_triggered());
         assert_eq!(s.enqueue(&conn, Topic::Transactions, big), Enqueued::Disconnected);
+    }
+
+    fn peer(n: u8) -> PeerId {
+        PeerId(B256::repeat_byte(n))
+    }
+
+    fn host(addr: &str) -> Option<Host> {
+        Host::of(addr.parse().unwrap())
+    }
+
+    #[test]
+    fn hosts_group_ipv6_by_prefix_and_exempt_default_loopback() {
+        assert_eq!(host("10.0.0.1:1"), Some(Host::V4(Ipv4Addr::new(10, 0, 0, 1))));
+        assert_ne!(host("10.0.0.1:1"), host("10.0.0.2:1"));
+        assert_eq!(host("10.0.0.1:1"), host("10.0.0.1:2"), "the port does not matter");
+        assert_eq!(host("[::ffff:10.0.0.1]:1"), host("10.0.0.1:1"), "IPv4-mapped");
+        assert_eq!(host("[2001:db8:1:2::1]:1"), host("[2001:db8:1:2:ffff::9]:1"), "same /64");
+        assert_ne!(host("[2001:db8:1:2::1]:1"), host("[2001:db8:1:3::1]:1"));
+        assert_eq!(host("127.0.0.1:1"), None);
+        assert_eq!(host("[::1]:1"), None);
+        assert_eq!(host("[::ffff:127.0.0.1]:1"), None);
+        assert!(host("127.0.0.2:1").is_some(), "only the default loopback address is exempt");
+    }
+
+    #[test]
+    fn inbound_peers_are_limited_per_host() {
+        let (s, _, me, _, _) = shared(10);
+        let attacker = host("10.0.0.1:1");
+        for n in 0..MAX_INBOUND_PER_HOST {
+            let p = peer(0x10 + n as u8);
+            s.register(p, p, attacker).unwrap();
+        }
+        let extra = peer(0x20);
+        assert!(!s.may_accept(attacker));
+        assert!(s.precheck(&extra, &extra, attacker).is_err());
+        assert!(matches!(
+            s.register(extra, extra, attacker),
+            Err(HandshakeError::Rejected("too many peers from this host"))
+        ));
+        // Other hosts, the exempt loopback and our own dials are unaffected.
+        let other = host("10.0.0.2:1");
+        assert!(s.may_accept(other) && s.may_accept(None));
+        s.register(extra, extra, other).unwrap();
+        s.register(peer(0x21), peer(0x21), None).unwrap();
+        s.register(peer(0x22), me, attacker).unwrap();
+        assert_eq!(s.peer_count(), MAX_INBOUND_PER_HOST + 3);
+    }
+
+    #[test]
+    fn slots_are_reserved_for_bootstrap_dials() {
+        let mut config = NetworkConfig::new(SocketAddr::from(([127, 0, 0, 1], 0)), 1);
+        config.max_peers = 4;
+        let local = LocalIdentity::new(Keypair::from_seed(&[1; 32]), 1);
+        let me = local.peer_id();
+        // Five bootstrap peers reserve at most half of the four slots.
+        let s = Shared::new(config, local, Arc::new(Events::default()), 5);
+        assert_eq!(s.max_inbound, 2);
+        s.register(peer(1), peer(1), None).unwrap();
+        s.register(peer(2), peer(2), None).unwrap();
+        assert!(!s.may_accept(None));
+        assert!(matches!(
+            s.register(peer(3), peer(3), None),
+            Err(HandshakeError::Rejected("too many inbound peers"))
+        ));
+        // Our own dials still get in, up to `max_peers` in total.
+        s.register(peer(4), me, None).unwrap();
+        s.register(peer(5), me, None).unwrap();
+        assert!(matches!(
+            s.register(peer(6), me, None),
+            Err(HandshakeError::Rejected("too many peers"))
+        ));
+        // No bootstrap peers: inbound may use every slot.
+        let mut config = NetworkConfig::new(SocketAddr::from(([127, 0, 0, 1], 0)), 1);
+        config.max_peers = 1;
+        let local = LocalIdentity::new(Keypair::from_seed(&[1; 32]), 1);
+        assert_eq!(
+            Shared::new(config.clone(), local, Arc::new(Events::default()), 0).max_inbound,
+            1
+        );
+        let local = LocalIdentity::new(Keypair::from_seed(&[1; 32]), 1);
+        assert_eq!(Shared::new(config, local, Arc::new(Events::default()), 3).max_inbound, 1);
+    }
+
+    #[test]
+    fn pending_handshakes_are_limited_per_host_and_released() {
+        let (s, _, _, _, _) = shared(10);
+        let h = host("10.0.0.1:1");
+        let slots: Vec<_> =
+            (0..MAX_PENDING_HANDSHAKES_PER_HOST).map(|_| s.pending_slot(h).unwrap()).collect();
+        assert!(s.pending_slot(h).is_none());
+        assert!(s.pending_slot(host("10.0.0.2:1")).is_some());
+        let exempt: Vec<_> = (0..10).map(|_| s.pending_slot(None).unwrap()).collect();
+        drop(exempt);
+        drop(slots);
+        assert!(lock(&s.pending_by_host).is_empty(), "entries do not outlive handshakes");
+        assert!(s.pending_slot(h).is_some());
+    }
+
+    /// Panicking handler callbacks are contained.
+    struct Panics;
+
+    impl NetworkHandler for Panics {
+        fn on_message(&self, _: PeerId, _: Topic, _: Bytes) {
+            panic!("on_message");
+        }
+        fn on_peer_connected(&self, _: PeerId) {
+            panic!("on_peer_connected");
+        }
+        fn on_peer_disconnected(&self, _: PeerId) {
+            panic!("on_peer_disconnected");
+        }
+    }
+
+    #[test]
+    fn handler_panics_do_not_corrupt_the_peer_table() {
+        let config = NetworkConfig::new(SocketAddr::from(([127, 0, 0, 1], 0)), 1);
+        let local = LocalIdentity::new(Keypair::from_seed(&[1; 32]), 1);
+        let s = Shared::new(config, local, Arc::new(Panics), 0);
+        let conn = s.register(peer(1), peer(1), None).unwrap();
+        assert!(s.is_connected(&peer(1)));
+        s.unregister(peer(1), conn.id, true);
+        assert!(!s.is_connected(&peer(1)));
+        assert!(!s.notify(|h| h.on_message(peer(1), Topic::Sync, Bytes::new())));
+        // The lock is not left poisoned or held.
+        s.register(peer(1), peer(1), None).unwrap();
     }
 
     #[test]

@@ -51,9 +51,16 @@ pub struct NetworkConfig {
     /// Chain id; peers on a different chain are rejected in the handshake.
     pub chain_id: u64,
     /// Maximum number of connected peers (inbound and outbound together).
+    ///
+    /// Inbound peers may use at most
+    /// `max_peers - min(bootstrap addresses, max_peers / 2)` of these slots,
+    /// so that they can never leave the node unable to dial its bootstrap
+    /// peers. One remote host (an IPv4 address or an IPv6 /64) may hold at
+    /// most 4 inbound connections; `127.0.0.1` and `::1` are exempt.
     pub max_peers: usize,
     /// Maximum number of inbound handshakes in progress at the same time.
-    /// Further connection attempts are dropped without any work.
+    /// Further connection attempts are dropped without any work. One remote
+    /// host may have at most 2 of them (`127.0.0.1` and `::1` are exempt).
     pub max_pending_handshakes: usize,
     /// Timeout for establishing a TCP connection to a peer.
     pub connect_timeout: Duration,

@@ -20,7 +20,7 @@ use tokio::time::{Instant, sleep};
 const TOPICS: [Topic; 3] = [Topic::Transactions, Topic::Consensus, Topic::Sync];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Event {
+pub(super) enum Event {
     Connected(PeerId),
     Disconnected(PeerId),
     Message(PeerId, Topic, Bytes),
@@ -28,7 +28,7 @@ enum Event {
 
 /// Handler that records everything.
 #[derive(Default)]
-struct Recorder {
+pub(super) struct Recorder {
     events: Mutex<Vec<Event>>,
 }
 
@@ -45,11 +45,11 @@ impl NetworkHandler for Recorder {
 }
 
 impl Recorder {
-    fn events(&self) -> Vec<Event> {
+    pub(super) fn events(&self) -> Vec<Event> {
         self.events.lock().unwrap().clone()
     }
 
-    fn messages(&self) -> Vec<(PeerId, Topic, Bytes)> {
+    pub(super) fn messages(&self) -> Vec<(PeerId, Topic, Bytes)> {
         self.events()
             .into_iter()
             .filter_map(|e| match e {
@@ -59,16 +59,16 @@ impl Recorder {
             .collect()
     }
 
-    fn has(&self, e: &Event) -> bool {
+    pub(super) fn has(&self, e: &Event) -> bool {
         self.events().contains(e)
     }
 
-    fn count(&self, e: &Event) -> usize {
+    pub(super) fn count(&self, e: &Event) -> usize {
         self.events().iter().filter(|x| *x == e).count()
     }
 
     /// Whether the last connect/disconnect event for `peer` is a connect.
-    fn believes_connected(&self, peer: PeerId) -> bool {
+    pub(super) fn believes_connected(&self, peer: PeerId) -> bool {
         self.events()
             .iter()
             .rev()
@@ -82,7 +82,7 @@ impl Recorder {
 }
 
 /// Poll `cond` until it holds (or fail after 20 s).
-async fn eventually(what: &str, cond: impl Fn() -> bool) {
+pub(super) async fn eventually(what: &str, cond: impl Fn() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(20);
     while !cond() {
         assert!(Instant::now() < deadline, "timed out waiting for: {what}");
@@ -90,18 +90,18 @@ async fn eventually(what: &str, cond: impl Fn() -> bool) {
     }
 }
 
-fn localhost() -> SocketAddr {
+pub(super) fn localhost() -> SocketAddr {
     SocketAddr::from(([127, 0, 0, 1], 0))
 }
 
 /// `N` distinct free ports (bound together, then released).
-fn free_addrs<const N: usize>() -> [SocketAddr; N] {
+pub(super) fn free_addrs<const N: usize>() -> [SocketAddr; N] {
     let listeners: Vec<_> =
         (0..N).map(|_| std::net::TcpListener::bind(localhost()).unwrap()).collect();
     std::array::from_fn(|i| listeners[i].local_addr().unwrap())
 }
 
-fn config(listen: SocketAddr, bootstrap: Vec<SocketAddr>) -> NetworkConfig {
+pub(super) fn config(listen: SocketAddr, bootstrap: Vec<SocketAddr>) -> NetworkConfig {
     let mut c = NetworkConfig::new(listen, CHAIN);
     c.bootstrap_peers = bootstrap;
     c.connect_timeout = Duration::from_secs(2);
@@ -113,14 +113,14 @@ fn config(listen: SocketAddr, bootstrap: Vec<SocketAddr>) -> NetworkConfig {
     c
 }
 
-struct Node {
-    svc: Arc<NetworkService>,
-    rec: Arc<Recorder>,
-    id: PeerId,
-    addr: SocketAddr,
+pub(super) struct Node {
+    pub(super) svc: Arc<NetworkService>,
+    pub(super) rec: Arc<Recorder>,
+    pub(super) id: PeerId,
+    pub(super) addr: SocketAddr,
 }
 
-async fn start(seed: u8, config: NetworkConfig) -> Node {
+pub(super) async fn start(seed: u8, config: NetworkConfig) -> Node {
     let rec = Arc::new(Recorder::default());
     let svc = NetworkService::start(config, key(seed), rec.clone()).await.unwrap();
     let id = svc.local_peer_id();
@@ -135,31 +135,53 @@ fn sorted(mut v: Vec<PeerId>) -> Vec<PeerId> {
 }
 
 /// A hand-driven peer speaking the wire protocol directly.
-struct RawPeer {
-    stream: TcpStream,
-    session: Session,
-    id: PeerId,
+pub(super) struct RawPeer {
+    pub(super) stream: TcpStream,
+    pub(super) session: Session,
+    pub(super) id: PeerId,
 }
 
-async fn raw_connect(addr: SocketAddr, seed: u8) -> Result<RawPeer, HandshakeError> {
-    let mut stream = TcpStream::connect(addr).await.map_err(WireError::Io)?;
+pub(super) async fn raw_connect(addr: SocketAddr, seed: u8) -> Result<RawPeer, HandshakeError> {
+    let stream = TcpStream::connect(addr).await.map_err(WireError::Io)?;
+    raw_handshake(stream, seed).await
+}
+
+/// Open a TCP connection to `addr` from the local address `src` (any
+/// `127.0.0.0/8` address works on Linux), to act as a distinct remote host.
+pub(super) async fn connect_from(src: [u8; 4], addr: SocketAddr) -> std::io::Result<TcpStream> {
+    let socket = tokio::net::TcpSocket::new_v4()?;
+    socket.bind(SocketAddr::from((src, 0)))?;
+    socket.connect(addr).await
+}
+
+/// Like [`raw_connect`], from the local address `src`.
+pub(super) async fn raw_connect_from(
+    src: [u8; 4],
+    addr: SocketAddr,
+    seed: u8,
+) -> Result<RawPeer, HandshakeError> {
+    let stream = connect_from(src, addr).await.map_err(WireError::Io)?;
+    raw_handshake(stream, seed).await
+}
+
+async fn raw_handshake(mut stream: TcpStream, seed: u8) -> Result<RawPeer, HandshakeError> {
     let local = LocalIdentity::new(key(seed), CHAIN);
     let est = initiate(&mut stream, &local).await?;
     Ok(RawPeer { stream, session: est.session, id: local.peer_id() })
 }
 
 impl RawPeer {
-    async fn send(&mut self, topic: Topic, payload: &[u8]) {
+    pub(super) async fn send(&mut self, topic: Topic, payload: &[u8]) {
         let frame = seal_message(&mut self.session.send, topic, payload).unwrap();
         self.stream.write_all(&frame).await.unwrap();
     }
 
-    async fn recv(&mut self) -> Result<Frame, WireError> {
+    pub(super) async fn recv(&mut self) -> Result<Frame, WireError> {
         read_frame(&mut self.stream, &mut self.session.recv).await
     }
 
     /// Read (ignoring keepalives and messages) until the node hangs up.
-    async fn expect_closed(&mut self) {
+    pub(super) async fn expect_closed(&mut self) {
         within("node closes the connection", async { while self.recv().await.is_ok() {} }).await;
     }
 }
