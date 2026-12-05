@@ -418,8 +418,11 @@ dependencies = [
 name = "artex-txpool"
 version = "0.1.0"
 dependencies = [
+ "alloy-rlp",
+ "artex-crypto",
  "artex-interfaces",
  "artex-primitives",
+ "proptest",
 ]
 
 [[package]]
