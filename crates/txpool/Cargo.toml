@@ -8,8 +8,13 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+artex-crypto.workspace = true
 artex-primitives.workspace = true
 artex-interfaces.workspace = true
+alloy-rlp.workspace = true
+
+[dev-dependencies]
+proptest = { version = "1.11", default-features = false, features = ["std"] }
 
 [lints]
 workspace = true
