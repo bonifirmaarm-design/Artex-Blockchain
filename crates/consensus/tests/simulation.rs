@@ -70,6 +70,31 @@ impl Net {
     }
 }
 
+/// A moment at which a node can crash, counted per node over its lifetime.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CrashPoint {
+    /// Right after the n-th WAL record is durable, before anything else.
+    AfterWal(usize),
+    /// During the n-th WAL write: the record never reaches the disk (a torn
+    /// or unsynced write), and nothing after it happens.
+    TornWal(usize),
+    /// At the n-th commit, before the application persists the block.
+    BeforeCommit(usize),
+    /// At the n-th commit, after the application persisted the block but
+    /// before the WAL is cleared.
+    AfterCommit(usize),
+}
+
+/// How a Byzantine node misbehaves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ByzMode {
+    /// Sends every message and a conflicting twin to everyone.
+    Twin,
+    /// Sends every message to a random half of the network and the
+    /// conflicting twin to the other half (split-brain equivocation).
+    Split,
+}
+
 enum Event {
     Deliver { to: usize, from: usize, message: ConsensusMessage },
     Timer { node: usize, epoch: u64, timeout: Timeout },
@@ -87,9 +112,13 @@ struct Node {
     /// incarnation are discarded.
     epoch: u64,
     byzantine: bool,
+    byz_mode: ByzMode,
     /// The node's application builds blocks everyone else rejects.
     bad_builder: bool,
     crash_after_next_wal: bool,
+    crash_point: Option<CrashPoint>,
+    wal_writes: usize,
+    commits_done: usize,
     evidence: usize,
 }
 
@@ -129,8 +158,12 @@ impl Sim {
                 wal: Vec::new(),
                 epoch: 0,
                 byzantine: false,
+                byz_mode: ByzMode::Twin,
                 bad_builder: false,
                 crash_after_next_wal: false,
+                crash_point: None,
+                wal_writes: 0,
+                commits_done: 0,
                 evidence: 0,
             })
             .collect();
@@ -302,7 +335,20 @@ impl Sim {
             let epoch = self.nodes[i].epoch;
             match output {
                 Output::PersistWal(record) => {
-                    self.nodes[i].wal.push(record);
+                    let node = &mut self.nodes[i];
+                    let k = node.wal_writes;
+                    node.wal_writes += 1;
+                    if node.crash_point == Some(CrashPoint::TornWal(k)) {
+                        node.crash_point = None;
+                        self.crash(i);
+                        return;
+                    }
+                    node.wal.push(record);
+                    if node.crash_point == Some(CrashPoint::AfterWal(k)) {
+                        node.crash_point = None;
+                        self.crash(i);
+                        return;
+                    }
                     if std::mem::take(&mut self.nodes[i].crash_after_next_wal) {
                         // The worst moment: logged, not yet broadcast.
                         self.crash(i);
@@ -341,6 +387,13 @@ impl Sim {
                 Output::Commit { block, certificate } => {
                     let height = block.header.number;
                     let node = &mut self.nodes[i];
+                    let k = node.commits_done;
+                    node.commits_done += 1;
+                    if node.crash_point == Some(CrashPoint::BeforeCommit(k)) {
+                        node.crash_point = None;
+                        self.crash(i);
+                        return;
+                    }
                     let committed = node.app.commit(&block, &certificate);
                     if !node.byzantine {
                         committed.expect("honest node commits a certified block");
@@ -354,6 +407,11 @@ impl Sim {
                                 self.commits.insert(height, hash);
                             }
                         }
+                    }
+                    if node.crash_point == Some(CrashPoint::AfterCommit(k)) {
+                        node.crash_point = None;
+                        self.crash(i);
+                        return;
                     }
                     node.wal.clear();
                     let head = node.app.head().unwrap();
@@ -426,13 +484,33 @@ impl Sim {
             }
             _ => None,
         };
+        let split = self.nodes[i].byz_mode == ByzMode::Split;
         for j in 0..self.n() {
-            if j != i {
-                self.send(i, j, message.clone());
-                if let Some(t) = &twin {
+            if j == i {
+                continue;
+            }
+            match &twin {
+                Some(t) if split => {
+                    let m = if self.rng.per_mille(500) { t.clone() } else { message.clone() };
+                    self.send(i, j, m);
+                }
+                Some(t) => {
+                    self.send(i, j, message.clone());
                     self.send(i, j, t.clone());
                 }
+                None => self.send(i, j, message.clone()),
             }
+        }
+    }
+
+    /// A Byzantine node "forgets" everything it signed (and its locks) and
+    /// starts over at its current height, so it signs conflicting messages
+    /// for rounds it already voted in.
+    fn amnesia(&mut self, i: usize) {
+        if self.nodes[i].sm.is_some() {
+            self.nodes[i].wal.clear();
+            self.crash(i);
+            self.restart(i);
         }
     }
 
@@ -774,7 +852,11 @@ fn randomized_seed_sweep() {
         }
         for &i in &byzantine {
             sim.nodes[i].byzantine = true;
+            if pick.per_mille(500) {
+                sim.nodes[i].byz_mode = ByzMode::Split;
+            }
         }
+        let amnesiac = pick.per_mille(500);
         sim.start_all();
         // Honest nodes crash (at the worst moment) only when that keeps the
         // faulty power below 1/3.
@@ -793,15 +875,103 @@ fn randomized_seed_sweep() {
                 sim.run_for(down);
                 sim.restart(victim);
             }
+            if amnesiac {
+                for &b in &byzantine {
+                    sim.amnesia(b);
+                }
+            }
             sim.assert_safe();
         }
         let target = sim.heights().into_iter().max().unwrap() + 4;
         let live = sim.run_until_height(target, 600_000);
         sim.assert_safe();
+        let states: Vec<_> = sim
+            .nodes
+            .iter()
+            .map(|node| node.sm.as_ref().map(|sm| (sm.round(), sm.step(), sm.lock_state().locked)))
+            .collect();
         assert!(
             live,
-            "seed {seed}: n={n} powers={powers:?} byzantine={byzantine:?} heights {:?}",
+            "seed {seed}: n={n} powers={powers:?} byzantine={byzantine:?} amnesiac={amnesiac} \
+             heights {:?} (round, step, lock) {states:?}",
             sim.heights()
         );
+    }
+}
+
+/// Byzantine nodes that equivocate to different halves of the network and
+/// periodically forget their own votes and locks (so they sign conflicting
+/// messages in rounds they already voted in), over lossy links.
+#[test]
+fn split_brain_amnesiac_byzantine_never_forks() {
+    for (powers, byzantine, seed) in [
+        (vec![1; 4], vec![0], 30),
+        (vec![1; 4], vec![2], 31),
+        (vec![1; 7], vec![1, 5], 32),
+        (vec![3, 1, 1, 2, 2], vec![1, 3], 33),
+    ] {
+        let net = Net { drop_per_mille: 50, max_delay: 250, ..Net::good() };
+        let mut sim = Sim::new(&powers, seed, net);
+        for &b in &byzantine {
+            sim.nodes[b].byzantine = true;
+            sim.nodes[b].byz_mode = ByzMode::Split;
+        }
+        sim.start_all();
+        for _ in 0..30 {
+            let wait = 100 + sim.rng.below(900);
+            sim.run_for(wait);
+            for &b in &byzantine {
+                sim.amnesia(b);
+            }
+            sim.assert_safe();
+        }
+        let target = sim.heights().into_iter().max().unwrap() + 3;
+        assert!(sim.run_until_height(target, 600_000), "seed {seed}: heights {:?}", sim.heights());
+        sim.assert_safe();
+    }
+}
+
+/// Crash one validator at every durable step of a run in turn: right after
+/// each WAL write, in the middle of each WAL write (the record is lost),
+/// and just before and just after each application commit (the WAL still
+/// holds the committed height). After a restart it must never sign a
+/// second, different message, and the network must stay live.
+#[test]
+fn crash_at_every_durable_step_never_double_signs() {
+    const SEED: u64 = 40;
+    const TARGET: u64 = 4;
+    for victim in [0usize, 1] {
+        let (wal_writes, commits) = {
+            let mut sim = Sim::new(&[1; 4], SEED, Net::good());
+            sim.start_all();
+            assert!(sim.run_until_height(TARGET, 120_000));
+            (sim.nodes[victim].wal_writes, sim.nodes[victim].commits_done)
+        };
+        assert!(wal_writes >= 2 * TARGET as usize, "{wal_writes} WAL writes");
+        let mut points = Vec::new();
+        for k in 0..wal_writes {
+            points.extend([CrashPoint::AfterWal(k), CrashPoint::TornWal(k)]);
+        }
+        for k in 0..commits {
+            points.extend([CrashPoint::BeforeCommit(k), CrashPoint::AfterCommit(k)]);
+        }
+        for (n, point) in points.into_iter().enumerate() {
+            let mut sim = Sim::new(&[1; 4], SEED, Net::good());
+            sim.nodes[victim].crash_point = Some(point);
+            sim.start_all();
+            let deadline = sim.now + 120_000;
+            while sim.nodes[victim].sm.is_some() && sim.now < deadline {
+                sim.run_for(10);
+            }
+            assert!(sim.nodes[victim].sm.is_none(), "victim {victim}: {point:?} never reached");
+            // Down for a varying while: from "immediately back" to "the
+            // others moved on without it".
+            sim.run_for((n as u64 * 337) % 2_500);
+            sim.restart(victim);
+            let target = sim.heights().into_iter().max().unwrap() + 2;
+            let live = sim.run_until_height(target, 300_000);
+            sim.assert_safe();
+            assert!(live, "victim {victim}: {point:?}: heights {:?}", sim.heights());
+        }
     }
 }

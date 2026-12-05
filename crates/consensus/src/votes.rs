@@ -73,12 +73,32 @@ impl VoteSet {
         }
     }
 
+    /// Whether [`Self::add_past_cap`] would keep a vote of `index` for
+    /// `block_hash`.
+    pub(crate) fn accepts_past_cap(&self, index: u32, block_hash: &B256) -> bool {
+        self.entries.get(&index).is_none_or(|e| e.signed_for(block_hash).is_none())
+    }
+
     /// Add `vote` of a validator with `power`.
     pub(crate) fn add(&mut self, vote: SignedVote, power: u64) -> AddVote {
+        self.add_inner(vote, power, false)
+    }
+
+    /// Like [`Self::add`], but a conflicting vote is kept even past the cap.
+    /// Only for a vote that a proof-of-lock we are checking needs: an
+    /// equivocator must not be able to hide it behind junk votes. The caller
+    /// bounds how many blocks that can be.
+    pub(crate) fn add_past_cap(&mut self, vote: SignedVote, power: u64) -> AddVote {
+        self.add_inner(vote, power, true)
+    }
+
+    fn add_inner(&mut self, vote: SignedVote, power: u64, past_cap: bool) -> AddVote {
         let hash = vote.vote.block_hash;
         match self.entries.get_mut(&vote.validator_index) {
             Some(e) if e.signed_for(&hash).is_some() => AddVote::Duplicate,
-            Some(e) if e.conflicting.len() >= MAX_CONFLICTING_PER_VALIDATOR => AddVote::Ignored,
+            Some(e) if !past_cap && e.conflicting.len() >= MAX_CONFLICTING_PER_VALIDATOR => {
+                AddVote::Ignored
+            }
             Some(e) => {
                 e.conflicting.push(vote);
                 AddVote::Conflict(Box::new(e.vote.clone()))
@@ -97,6 +117,12 @@ impl VoteSet {
     /// The counted vote of validator `index`.
     pub(crate) fn get(&self, index: u32) -> Option<&SignedVote> {
         self.entries.get(&index).map(|e| &e.vote)
+    }
+
+    /// The vote of validator `index` for `block_hash`, counted or
+    /// conflicting, if we have one.
+    pub(crate) fn signed(&self, index: u32, block_hash: &B256) -> Option<&SignedVote> {
+        self.entries.get(&index).and_then(|e| e.signed_for(block_hash))
     }
 
     /// Counted power for `block_hash` (`B256::ZERO` = nil).
