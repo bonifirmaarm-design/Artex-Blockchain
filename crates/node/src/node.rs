@@ -1,24 +1,25 @@
 //! Assembling and running a node: storage → executor → pool → application,
-//! then network (with sync and the consensus seam), block production and
-//! RPC as configured.
+//! then network (with block sync and, on validators, BFT consensus), the
+//! single-validator producer of `dev`, and RPC as configured.
 
 use crate::config::database_path;
-use crate::consensus::{self, ConsensusContext, ConsensusEngine};
+use crate::consensus::{self, VALIDATOR_SYNC_LAG, WAL_DIR_NAME};
 use crate::sync::{SyncManager, TICK_INTERVAL};
 use crate::{
     ConsensusConfig, GenesisFile, GossipPool, NetworkSlot, NodeApp, NodeConfig, NodeError,
     NodeHandler, SoloProducer, keys,
 };
+use artex_consensus::{ConsensusHandle, ConsensusStatus};
 use artex_crypto::Keypair;
 use artex_execution::EvmExecutor;
-use artex_interfaces::{Executor, Network, PeerId, Storage, TxPool};
+use artex_interfaces::{Application, BlockStore, Executor, Network, PeerId, Storage, TxPool};
 use artex_network::{NetworkConfig, NetworkService};
 use artex_primitives::{B256, Genesis};
 use artex_rpc::{RpcConfig, RpcDeps, RpcHandle, RpcServer};
 use artex_storage::Store;
 use artex_txpool::{Pool, PoolConfig};
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::watch;
@@ -127,7 +128,7 @@ pub struct RpcOptions {
 /// What [`start`] runs.
 #[derive(Default)]
 pub struct NodeOptions {
-    /// Join the peer-to-peer network (with block sync and consensus).
+    /// Join the peer-to-peer network (block sync; consensus on validators).
     pub network: Option<NetworkOptions>,
     /// Serve JSON-RPC.
     pub rpc: Option<RpcOptions>,
@@ -135,20 +136,24 @@ pub struct NodeOptions {
     pub validator_key: Option<Keypair>,
     /// Consensus timeouts; `block_time_ms` also paces the solo producer.
     pub consensus: ConsensusConfig,
-    /// When no BFT engine runs and the validator key alone holds a quorum,
-    /// produce blocks with [`SoloProducer`].
+    /// Write-ahead log of the consensus engine (one per validator, never
+    /// shared). Required for a validator that joins a network.
+    pub wal_dir: Option<PathBuf>,
+    /// Without a network: produce blocks with [`SoloProducer`] if the
+    /// validator key alone holds a quorum (`artex-node dev`).
     pub solo_producer: bool,
 }
 
-/// A started node. Dropping it stops block production and the network in
-/// the background; [`RunningNode::shutdown`] stops everything and waits.
+/// A started node. Dropping it stops block production, consensus and the
+/// network in the background; [`RunningNode::shutdown`] stops everything
+/// and waits.
 pub struct RunningNode {
     /// The components.
     pub node: Node,
     network: Option<Arc<NetworkService>>,
     sync: Option<Arc<SyncManager>>,
     rpc: Option<RpcHandle>,
-    consensus: Option<Arc<dyn ConsensusEngine>>,
+    consensus: Option<ConsensusHandle>,
     producing: bool,
     stop: watch::Sender<bool>,
     tasks: Vec<JoinHandle<()>>,
@@ -160,6 +165,7 @@ impl core::fmt::Debug for RunningNode {
             .field("node", &self.node)
             .field("p2p", &self.p2p_addr())
             .field("rpc", &self.rpc_addr())
+            .field("consensus", &self.consensus.is_some())
             .field("producing", &self.producing)
             .finish_non_exhaustive()
     }
@@ -196,6 +202,11 @@ impl RunningNode {
         self.sync.as_ref()
     }
 
+    /// The BFT engine, if this node is a validator on a network.
+    pub fn consensus(&self) -> Option<&ConsensusHandle> {
+        self.consensus.as_ref()
+    }
+
     /// Whether this node produces blocks on its own ([`SoloProducer`]).
     pub fn is_producing(&self) -> bool {
         self.producing
@@ -206,12 +217,25 @@ impl RunningNode {
         self.consensus.is_some()
     }
 
+    /// Resolves with the reason once the consensus engine halts; never
+    /// resolves if no engine runs.
+    pub async fn consensus_halted(&self) -> String {
+        let Some(handle) = &self.consensus else {
+            return std::future::pending().await;
+        };
+        let mut status = handle.watch_status();
+        match status.wait_for(|s: &ConsensusStatus| s.halted.is_some()).await {
+            Ok(s) => s.halted.clone().unwrap_or_default(),
+            Err(_) => "consensus engine stopped".to_string(),
+        }
+    }
+
     /// Stop block production, consensus, RPC and the network, and wait
     /// for background tasks.
     pub async fn shutdown(mut self) {
         self.stop.send_replace(true);
         if let Some(engine) = self.consensus.take() {
-            engine.shutdown();
+            engine.shutdown().await;
         }
         if let Some(rpc) = self.rpc.take() {
             rpc.stop();
@@ -232,6 +256,25 @@ impl RunningNode {
 impl Drop for RunningNode {
     fn drop(&mut self) {
         self.stop.send_replace(true);
+        if let Some(engine) = self.consensus.take()
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            runtime.spawn(async move { engine.shutdown().await });
+        }
+    }
+}
+
+/// The validator key, if it belongs to the validator set.
+fn active_validator(node: &Node, key: Option<&Keypair>) -> Option<Keypair> {
+    let key = key?;
+    if node.app.validators().index_of(&key.address()).is_some() {
+        Some(key.clone())
+    } else {
+        tracing::warn!(
+            validator = %key.address(),
+            "validator key is not in the genesis validator set; running as a full node"
+        );
+        None
     }
 }
 
@@ -239,20 +282,31 @@ impl Drop for RunningNode {
 ///
 /// Must run inside a multi-threaded tokio runtime.
 pub async fn start(node: Node, opts: NodeOptions) -> Result<RunningNode, NodeError> {
+    let runtime = tokio::runtime::Handle::try_current()
+        .map_err(|_| NodeError::Config("the node must run inside a tokio runtime".into()))?;
     let (stop, stop_rx) = watch::channel(false);
     let mut tasks = Vec::new();
     let chain_id = node.genesis.chain_id;
+    let validator = active_validator(&node, opts.validator_key.as_ref());
+    if opts.network.is_some() && validator.is_some() && opts.wal_dir.is_none() {
+        return Err(NodeError::Config("a validator needs a consensus WAL directory".into()));
+    }
 
     let mut network = None;
     let mut sync = None;
     let mut engine = None;
     if let Some(net) = opts.network {
-        let sync_manager =
-            SyncManager::new(Arc::clone(&node.app), node.genesis_hash, Arc::clone(&node.network));
+        let sync_manager = SyncManager::new(
+            Arc::clone(&node.app),
+            node.genesis_hash,
+            Arc::clone(&node.network),
+            runtime.clone(),
+        );
         let handler = NodeHandler::new(
             Arc::clone(&node.pool),
             Arc::clone(&node.network),
             Arc::clone(&sync_manager),
+            &runtime,
             stop_rx.clone(),
         );
         let mut config = NetworkConfig::new(net.listen, chain_id);
@@ -266,33 +320,30 @@ pub async fn start(node: Node, opts: NodeOptions) -> Result<RunningNode, NodeErr
             "p2p network listening"
         );
 
-        // --- The consensus seam -------------------------------------------
-        let ctx = ConsensusContext {
-            chain_id,
-            app: Arc::clone(&node.app) as Arc<dyn artex_interfaces::Application>,
-            network: Arc::clone(&service) as Arc<dyn Network>,
-            validator_key: opts.validator_key.clone(),
-            config: opts.consensus,
-        };
-        if let Some(e) = consensus::start_consensus(ctx) {
-            handler.set_consensus(Arc::clone(&e));
-            engine = Some(e);
+        if let (Some(key), Some(wal_dir)) = (&validator, &opts.wal_dir) {
+            let handle = consensus::start_engine(
+                consensus::engine_config(chain_id, &opts.consensus, wal_dir),
+                key.clone(),
+                Arc::clone(&node.app) as Arc<dyn Application>,
+                Arc::clone(&service) as Arc<dyn Network>,
+                Arc::clone(&node.storage) as Arc<dyn BlockStore>,
+            );
+            handler.set_consensus(Arc::new(handle.clone()));
+            sync_manager.set_min_lag(VALIDATOR_SYNC_LAG);
+            engine = Some(handle);
         }
-        // -------------------------------------------------------------------
 
-        tasks.push(spawn_sync_ticker(Arc::clone(&sync_manager), stop_rx.clone()));
+        tasks.push(spawn_sync_ticker(&runtime, Arc::clone(&sync_manager), stop_rx.clone()));
         network = Some(service);
         sync = Some(sync_manager);
     }
 
     let mut producing = false;
-    if engine.is_none()
-        && let Some(key) = &opts.validator_key
+    if network.is_none()
+        && opts.solo_producer
+        && let Some(key) = &validator
     {
-        let set = node.app.validators();
-        if set.index_of(&key.address()).is_none() {
-            tracing::warn!(validator = %key.address(), "validator key is not in the genesis validator set; running as a full node");
-        } else if opts.solo_producer && SoloProducer::can_produce(set, key) {
+        if SoloProducer::can_produce(node.app.validators(), key) {
             let producer = Arc::new(SoloProducer::new(Arc::clone(&node.app), key.clone())?);
             tasks.push(producer.spawn(opts.consensus.block_time(), stop_rx.clone()));
             producing = true;
@@ -304,7 +355,7 @@ pub async fn start(node: Node, opts: NodeOptions) -> Result<RunningNode, NodeErr
         } else {
             tracing::warn!(
                 validator = %key.address(),
-                "BFT consensus is not wired in yet: following the chain through block sync only"
+                "without a network only a validator holding a quorum alone can produce blocks"
             );
         }
     }
@@ -327,8 +378,12 @@ pub async fn start(node: Node, opts: NodeOptions) -> Result<RunningNode, NodeErr
     Ok(RunningNode { node, network, sync, rpc, consensus: engine, producing, stop, tasks })
 }
 
-fn spawn_sync_ticker(sync: Arc<SyncManager>, mut stop: watch::Receiver<bool>) -> JoinHandle<()> {
-    tokio::spawn(async move {
+fn spawn_sync_ticker(
+    runtime: &tokio::runtime::Handle,
+    sync: Arc<SyncManager>,
+    mut stop: watch::Receiver<bool>,
+) -> JoinHandle<()> {
+    runtime.spawn(async move {
         let mut ticker = tokio::time::interval(TICK_INTERVAL);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
@@ -370,7 +425,9 @@ pub async fn resolve_peers(entries: &[String], attempts: u32) -> Vec<SocketAddr>
     out
 }
 
-/// `artex-node run`: start a node from its configuration file.
+/// `artex-node run`: start a node from its configuration file. Validators
+/// run BFT consensus with the WAL in `<data_dir>/consensus-wal`; other
+/// nodes follow the chain through block sync.
 pub async fn run_from_config(config: &NodeConfig) -> Result<RunningNode, NodeError> {
     let genesis = GenesisFile::load_genesis(&config.genesis)?;
     let node = Node::open(&config.data_dir, genesis)?;
@@ -397,7 +454,8 @@ pub async fn run_from_config(config: &NodeConfig) -> Result<RunningNode, NodeErr
             .then(|| RpcOptions { listen: config.rpc.listen, cors: config.rpc.cors.clone() }),
         validator_key,
         consensus: config.consensus,
-        solo_producer: true,
+        wal_dir: Some(config.data_dir.join(WAL_DIR_NAME)),
+        solo_producer: false,
     };
     start(node, opts).await
 }

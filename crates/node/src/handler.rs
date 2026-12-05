@@ -7,7 +7,7 @@
 //! sender, and only if the pool accepted it as new. Known, invalid and
 //! already-included transactions stop spreading at the first honest node.
 
-use crate::ConsensusEngine;
+use crate::ConsensusSink;
 use crate::consensus::NoConsensus;
 use crate::sync::SyncManager;
 use artex_interfaces::{Network, NetworkHandler, PeerId, PoolError, Topic, TxPool};
@@ -118,11 +118,11 @@ struct IncomingTx {
 /// * `Transactions`: one encoded transaction per message (at most
 ///   `MAX_TX_SIZE_BYTES`). Decoded on the network task, validated by the
 ///   pool on worker tasks, relayed if new.
-/// * `Consensus`: forwarded to the [`ConsensusEngine`] (the seam).
+/// * `Consensus`: forwarded to the consensus engine ([`ConsensusSink`]).
 /// * `Sync`: handled by the [`SyncManager`].
 pub struct NodeHandler {
     sync: Arc<SyncManager>,
-    consensus: RwLock<Arc<dyn ConsensusEngine>>,
+    consensus: RwLock<Arc<dyn ConsensusSink>>,
     txs: mpsc::Sender<IncomingTx>,
 }
 
@@ -135,18 +135,19 @@ impl core::fmt::Debug for NodeHandler {
 impl NodeHandler {
     /// A handler inserting gossiped transactions into `pool` (the plain
     /// pool, not a [`GossipPool`]: the handler relays by itself). Spawns the
-    /// validation workers on the current tokio runtime; they stop when
-    /// `stop` turns true or the handler is dropped.
+    /// validation workers on `runtime`; they stop when `stop` turns true or
+    /// the handler is dropped.
     pub fn new(
         pool: Arc<dyn TxPool>,
         network: Arc<NetworkSlot>,
         sync: Arc<SyncManager>,
+        runtime: &tokio::runtime::Handle,
         stop: watch::Receiver<bool>,
     ) -> Arc<Self> {
         let (txs, rx) = mpsc::channel(TX_QUEUE_CAPACITY);
         let rx = Arc::new(AsyncMutex::new(rx));
         for _ in 0..TX_WORKERS {
-            tokio::spawn(tx_worker(
+            runtime.spawn(tx_worker(
                 Arc::clone(&rx),
                 Arc::clone(&pool),
                 Arc::clone(&network),
@@ -156,12 +157,12 @@ impl NodeHandler {
         Arc::new(Self { sync, consensus: RwLock::new(Arc::new(NoConsensus)), txs })
     }
 
-    /// Route consensus messages and peer events to `engine`.
-    pub fn set_consensus(&self, engine: Arc<dyn ConsensusEngine>) {
+    /// Route consensus messages to `engine`.
+    pub fn set_consensus(&self, engine: Arc<dyn ConsensusSink>) {
         *self.consensus.write().unwrap_or_else(PoisonError::into_inner) = engine;
     }
 
-    fn consensus(&self) -> Arc<dyn ConsensusEngine> {
+    fn consensus(&self) -> Arc<dyn ConsensusSink> {
         Arc::clone(&self.consensus.read().unwrap_or_else(PoisonError::into_inner))
     }
 
@@ -228,13 +229,11 @@ impl NetworkHandler for NodeHandler {
     fn on_peer_connected(&self, peer: PeerId) {
         tracing::info!(%peer, "peer connected");
         self.sync.on_peer_connected(peer);
-        self.consensus().on_peer_connected(peer);
     }
 
     fn on_peer_disconnected(&self, peer: PeerId) {
         tracing::info!(%peer, "peer disconnected");
         self.sync.on_peer_disconnected(peer);
-        self.consensus().on_peer_disconnected(peer);
     }
 }
 

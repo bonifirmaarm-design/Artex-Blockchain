@@ -802,6 +802,7 @@ name = "artex-node"
 version = "0.1.0"
 dependencies = [
  "alloy-rlp",
+ "artex-consensus",
  "artex-crypto",
  "artex-execution",
  "artex-interfaces",

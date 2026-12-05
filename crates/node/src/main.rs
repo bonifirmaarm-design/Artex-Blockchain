@@ -63,7 +63,7 @@ enum Command {
         #[arg(long)]
         data_dir: Option<PathBuf>,
     },
-    /// Run a node from its config.toml.
+    /// Run a node from its config.toml (validators run BFT consensus).
     Run {
         /// config.toml
         #[arg(long)]
@@ -205,11 +205,16 @@ async fn shutdown_signal() {
     }
 }
 
+/// Run until Ctrl-C / SIGTERM, or until the consensus engine halts (then
+/// exit with an error, so a supervisor can restart the node).
 async fn run_until_signal(running: RunningNode) -> Result<(), NodeError> {
-    shutdown_signal().await;
+    let result = tokio::select! {
+        () = shutdown_signal() => Ok(()),
+        reason = running.consensus_halted() => Err(NodeError::Consensus(reason)),
+    };
     tracing::info!("shutting down");
     running.shutdown().await;
-    Ok(())
+    result
 }
 
 fn keygen(out: &std::path::Path) -> Result<(), NodeError> {
@@ -323,9 +328,9 @@ fn print_info() {
         ("execution", "ready"),
         ("txpool", "ready"),
         ("network", "ready"),
-        ("consensus", "in progress — single-validator chains only"),
+        ("consensus", "ready: Tendermint BFT with WAL"),
         ("rpc", "ready"),
-        ("node", "ready: dev, run, testnet, sync"),
+        ("node", "ready: dev, run (BFT validators, full nodes), testnet, sync"),
     ] {
         println!("  {name:<12} {status}");
     }

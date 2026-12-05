@@ -23,6 +23,7 @@ artex-storage = { path = "../storage" }
 artex-execution = { path = "../execution" }
 artex-txpool = { path = "../txpool" }
 artex-network = { path = "../network" }
+artex-consensus = { path = "../consensus" }
 artex-rpc = { path = "../rpc" }
 alloy-rlp.workspace = true
 clap.workspace = true

@@ -1,4 +1,4 @@
-//! Node-level errors (start-up, configuration, block production).
+//! Node-level errors (start-up, configuration, block production, consensus).
 
 use artex_interfaces::{AppError, StorageError};
 use std::path::PathBuf;
@@ -40,6 +40,9 @@ pub enum NodeError {
     /// The RPC server could not start.
     #[error(transparent)]
     Rpc(#[from] artex_rpc::RpcServerError),
+    /// The consensus engine halted (e.g. a storage failure).
+    #[error("consensus halted: {0}")]
+    Consensus(String),
 }
 
 impl NodeError {

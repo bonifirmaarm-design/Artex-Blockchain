@@ -32,13 +32,19 @@
 //! listen = "127.0.0.1:8545"
 //! cors = ["*"]
 //!
-//! [consensus]                        # placeholder until BFT is wired in
-//! block_time_ms = 1000
+//! [consensus]                        # BFT timeouts, milliseconds
+//! block_time_ms = 1000               # pause after a commit
+//! propose_timeout_ms = 3000
+//! prevote_timeout_ms = 1000
+//! precommit_timeout_ms = 1000
+//! timeout_delta_ms = 500             # added per round
+//! rebroadcast_ms = 1000
 //! ```
 //!
 //! Relative paths are resolved against the directory of the config file.
 
 use crate::NodeError;
+use artex_consensus::Timeouts;
 use artex_crypto::PublicKey;
 use artex_primitives::{
     Address, Genesis, GenesisAccount, KEY_REGISTRY_ADDRESS, MIN_BASE_FEE_PER_GAS, U256, Validator,
@@ -320,14 +326,15 @@ impl Default for RpcSection {
     }
 }
 
-/// `[consensus]`: timeouts of the BFT engine.
+/// `[consensus]`: timeouts of the BFT engine ([`Self::timeouts`]).
 ///
-/// A placeholder until the consensus engine is wired in; `block_time_ms` is
-/// already used by the single-validator producer.
+/// `block_time_ms` also paces the single-validator producer of `dev`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConsensusConfig {
-    /// Target time between blocks (the commit timeout), milliseconds.
+    /// Pause between committing a block and starting the next height (the
+    /// commit timeout), milliseconds. The block interval is this plus one
+    /// round of proposal and votes.
     #[serde(default = "default_block_time")]
     pub block_time_ms: u64,
     /// How long to wait for a proposal in round 0, milliseconds.
@@ -342,6 +349,10 @@ pub struct ConsensusConfig {
     /// Added to every timeout per round, milliseconds.
     #[serde(default = "default_timeout_delta")]
     pub timeout_delta_ms: u64,
+    /// How often a validator re-sends its latest messages (lost messages
+    /// would otherwise stall a round), milliseconds.
+    #[serde(default = "default_rebroadcast")]
+    pub rebroadcast_ms: u64,
 }
 
 const fn default_block_time() -> u64 {
@@ -356,6 +367,9 @@ const fn default_vote_timeout() -> u64 {
 const fn default_timeout_delta() -> u64 {
     500
 }
+const fn default_rebroadcast() -> u64 {
+    1_000
+}
 
 impl Default for ConsensusConfig {
     fn default() -> Self {
@@ -365,6 +379,7 @@ impl Default for ConsensusConfig {
             prevote_timeout_ms: default_vote_timeout(),
             precommit_timeout_ms: default_vote_timeout(),
             timeout_delta_ms: default_timeout_delta(),
+            rebroadcast_ms: default_rebroadcast(),
         }
     }
 }
@@ -375,6 +390,22 @@ impl ConsensusConfig {
         Duration::from_millis(self.block_time_ms)
     }
 
+    /// The engine's round timeouts; `timeout_delta_ms` is the per-round
+    /// increase of all three step timeouts.
+    pub fn timeouts(&self) -> Timeouts {
+        let ms = Duration::from_millis;
+        Timeouts {
+            propose: ms(self.propose_timeout_ms),
+            propose_delta: ms(self.timeout_delta_ms),
+            prevote: ms(self.prevote_timeout_ms),
+            prevote_delta: ms(self.timeout_delta_ms),
+            precommit: ms(self.precommit_timeout_ms),
+            precommit_delta: ms(self.timeout_delta_ms),
+            commit: ms(self.block_time_ms),
+            rebroadcast: ms(self.rebroadcast_ms),
+        }
+    }
+
     fn validate(&self) -> Result<(), String> {
         const MAX_MS: u64 = 10 * 60 * 1000;
         for (name, v) in [
@@ -382,6 +413,7 @@ impl ConsensusConfig {
             ("propose_timeout_ms", self.propose_timeout_ms),
             ("prevote_timeout_ms", self.prevote_timeout_ms),
             ("precommit_timeout_ms", self.precommit_timeout_ms),
+            ("rebroadcast_ms", self.rebroadcast_ms),
         ] {
             if v == 0 || v > MAX_MS {
                 return Err(format!("consensus.{name} must be between 1 and {MAX_MS}"));

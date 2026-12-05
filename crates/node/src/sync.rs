@@ -21,6 +21,7 @@ use artex_interfaces::{Application, PeerId, Storage, StorageError, Topic};
 use artex_network::MAX_SYNC_PAYLOAD;
 use artex_primitives::{B256, Block, Bytes, CommitCertificate, rlp_decode_exact, rlp_encode};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -233,6 +234,7 @@ pub struct SyncManager {
     runtime: tokio::runtime::Handle,
     state: Mutex<SyncState>,
     serving: Mutex<BTreeSet<PeerId>>,
+    min_lag: AtomicU64,
 }
 
 impl core::fmt::Debug for SyncManager {
@@ -243,16 +245,30 @@ impl core::fmt::Debug for SyncManager {
 
 impl SyncManager {
     /// A sync manager for `app`; messages go out through `network` once it
-    /// is set. Must be created inside a tokio runtime.
-    pub fn new(app: Arc<NodeApp>, genesis_hash: B256, network: Arc<NetworkSlot>) -> Arc<Self> {
+    /// is set, blocking work runs on `runtime`.
+    pub fn new(
+        app: Arc<NodeApp>,
+        genesis_hash: B256,
+        network: Arc<NetworkSlot>,
+        runtime: tokio::runtime::Handle,
+    ) -> Arc<Self> {
         Arc::new(Self {
             app,
             genesis_hash,
             network,
-            runtime: tokio::runtime::Handle::current(),
+            runtime,
             state: Mutex::new(SyncState::default()),
             serving: Mutex::new(BTreeSet::new()),
+            min_lag: AtomicU64::new(1),
         })
+    }
+
+    /// Request blocks only from peers at least `lag` (≥ 1) heights ahead.
+    /// Validators running consensus use
+    /// [`crate::consensus::VALIDATOR_SYNC_LAG`], leaving small gaps to the
+    /// engine's own catch-up.
+    pub fn set_min_lag(&self, lag: u64) {
+        self.min_lag.store(lag.max(1), Ordering::Relaxed);
     }
 
     /// Our current [`Status`].
@@ -423,6 +439,7 @@ impl SyncManager {
             Ok(h) => h.number,
             Err(_) => return,
         };
+        let wanted = our.saturating_add(self.min_lag.load(Ordering::Relaxed));
         let now = Instant::now();
         let peer = {
             let mut st = lock(&self.state);
@@ -433,7 +450,7 @@ impl SyncManager {
             let best = st
                 .heads
                 .iter()
-                .filter(|(p, h)| **h > our && !st.penalized.contains_key(p))
+                .filter(|(p, h)| **h >= wanted && !st.penalized.contains_key(p))
                 .max_by_key(|(_, h)| **h)
                 .map(|(p, _)| *p);
             let Some(peer) = best else {

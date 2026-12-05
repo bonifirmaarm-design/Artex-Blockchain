@@ -138,6 +138,7 @@ pub async fn start_dev(opts: DevOptions) -> Result<DevNode, NodeError> {
         rpc: Some(RpcOptions { listen: opts.rpc_listen, cors: opts.cors.clone() }),
         validator_key: Some(dev_validator_key()),
         consensus: ConsensusConfig { block_time_ms, ..ConsensusConfig::default() },
+        wal_dir: None,
         solo_producer: true,
     };
     let running = node::start(node, node_opts).await?;
