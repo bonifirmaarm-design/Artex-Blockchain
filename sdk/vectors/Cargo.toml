@@ -1,0 +1,22 @@
+[package]
+name = "artex-sdk-vectors"
+description = "Generates cross-implementation test vectors for the TypeScript SDK from the Rust reference code"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97"
+publish = false
+
+# Standalone: not a member of the root workspace, so it never affects
+# `cargo test --workspace` or the node's dependency graph.
+[workspace]
+
+[dependencies]
+artex-crypto = { path = "../../crates/crypto" }
+artex-primitives = { path = "../../crates/primitives" }
+alloy-rlp = "0.3"
+hex = "0.4"
+serde_json = { version = "1", features = ["preserve_order"] }
+
+[profile.dev]
+# ML-DSA is very slow unoptimised.
+opt-level = 2
